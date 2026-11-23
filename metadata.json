@@ -1,0 +1,6 @@
+{
+  "name": "PrivLens",
+  "description": "Privacy-first hybrid AI rental lease interpreter powered by Firebase AI Logic. Redacts PII on-device with Gemini Nano before any anonymized facts reach the cloud.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
