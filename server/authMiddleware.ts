@@ -20,6 +20,29 @@ const SESSION_SECRET =
   process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const FIREBASE_TOKEN_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const MAX_TOKEN_CACHE_ENTRIES = 500;
+
+const verifiedFirebaseTokenCache = new Map<
+  string,
+  { user: VerifiedAuthUser; expiresAtMs: number }
+>();
+
+function getFirebaseWebApiKey(): string | null {
+  const apiKey =
+    process.env.FIREBASE_WEB_API_KEY?.trim() || process.env.VITE_FIREBASE_API_KEY?.trim();
+  if (!apiKey || apiKey === '$API_KEY') return null;
+  return apiKey;
+}
+
+/**
+ * True when live Firebase Auth is configured on the server.
+ * When true, preview session minting is disabled and every protected API call
+ * must present a verified Firebase ID token.
+ */
+export function isFirebaseAuthRequired(): boolean {
+  return getFirebaseWebApiKey() !== null;
+}
 
 function signPayload(payloadB64: string): string {
   return crypto
@@ -61,6 +84,7 @@ export function verifySignedSessionToken(token: string): VerifiedAuthUser | null
       exp?: number;
     };
     if (!parsed.uid || !parsed.email || typeof parsed.exp !== 'number') return null;
+    if (!parsed.uid.startsWith('preview_')) return null;
     if (Date.now() > parsed.exp) return null;
     return {
       uid: parsed.uid,
@@ -73,13 +97,21 @@ export function verifySignedSessionToken(token: string): VerifiedAuthUser | null
 }
 
 /**
- * Verifies a real Firebase ID token via Firebase Auth Identity Toolkit when a Firebase
- * Web API key is configured on the server, falling back cleanly if not configured.
+ * Verifies a real Firebase ID token via Firebase Auth Identity Toolkit with a
+ * bounded 5-minute SHA-256 verification cache so repeat calls run in <1ms.
  */
-async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedAuthUser | null> {
-  const apiKey =
-    process.env.FIREBASE_WEB_API_KEY?.trim() || process.env.VITE_FIREBASE_API_KEY?.trim();
-  if (!apiKey || apiKey === '$API_KEY') return null;
+export async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedAuthUser | null> {
+  const apiKey = getFirebaseWebApiKey();
+  if (!apiKey) return null;
+
+  const tokenHash = crypto.createHash('sha256').update(idToken).digest('hex');
+  const cached = verifiedFirebaseTokenCache.get(tokenHash);
+  if (cached) {
+    if (Date.now() < cached.expiresAtMs) {
+      return cached.user;
+    }
+    verifiedFirebaseTokenCache.delete(tokenHash);
+  }
 
   try {
     const resp = await fetch(
@@ -92,15 +124,31 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedAuthUser 
     );
     if (!resp.ok) return null;
     const data = (await resp.json()) as {
-      users?: Array<{ localId?: string; email?: string; displayName?: string }>;
+      users?: Array<{
+        localId?: string;
+        email?: string;
+        displayName?: string;
+        disabled?: boolean;
+      }>;
     };
     const u = data.users?.[0];
-    if (!u?.localId || !u?.email) return null;
-    return {
+    if (!u?.localId || !u?.email || u.disabled === true) return null;
+
+    const verified: VerifiedAuthUser = {
       uid: u.localId,
       email: u.email,
       displayName: u.displayName || u.email.split('@')[0] || 'Renter',
     };
+
+    if (verifiedFirebaseTokenCache.size >= MAX_TOKEN_CACHE_ENTRIES) {
+      const oldest = verifiedFirebaseTokenCache.keys().next().value;
+      if (oldest) verifiedFirebaseTokenCache.delete(oldest);
+    }
+    verifiedFirebaseTokenCache.set(tokenHash, {
+      user: verified,
+      expiresAtMs: Date.now() + FIREBASE_TOKEN_CACHE_TTL_MS,
+    });
+    return verified;
   } catch {
     return null;
   }
@@ -123,18 +171,22 @@ export async function requireAuth(
     return;
   }
 
-  // 1. Check server-signed session token
-  const signedUser = verifySignedSessionToken(token);
-  if (signedUser) {
-    req.authUser = signedUser;
-    next();
+  // 1. When live Firebase Auth is configured, ONLY accept verified Firebase ID tokens
+  if (isFirebaseAuthRequired()) {
+    const firebaseUser = await verifyFirebaseIdToken(token);
+    if (firebaseUser) {
+      req.authUser = firebaseUser;
+      next();
+      return;
+    }
+    res.status(401).json({ error: 'Invalid or expired Firebase session. Please sign in again.' });
     return;
   }
 
-  // 2. Check live Firebase Auth ID token
-  const firebaseUser = await verifyFirebaseIdToken(token);
-  if (firebaseUser) {
-    req.authUser = firebaseUser;
+  // 2. Local/preview fallback (strictly preview_* UIDs signed by this server)
+  const signedUser = verifySignedSessionToken(token);
+  if (signedUser) {
+    req.authUser = signedUser;
     next();
     return;
   }

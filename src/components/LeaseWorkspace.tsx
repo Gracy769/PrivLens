@@ -36,6 +36,7 @@ import {
   type SavedAnonymizedSummary,
 } from '../lib/storage';
 import { extractTextFromPdfFile } from '../lib/pdfExtractor';
+import { sanitizeUntrustedDocumentText } from '../lib/nanoEngine';
 import { ApproveBeforeSendPanel } from './ApproveBeforeSendPanel';
 import { AnalysisReportPanel } from './AnalysisReportPanel';
 import type {
@@ -250,12 +251,29 @@ export function LeaseWorkspace({
       return;
     }
 
+    const lowerName = file.name.toLowerCase();
+    const isAllowedText =
+      lowerName.endsWith('.txt') ||
+      lowerName.endsWith('.md') ||
+      file.type === 'text/plain' ||
+      file.type === 'text/markdown';
+
+    if (!isAllowedText) {
+      setInputError('Unsupported file type. Please upload a .pdf, .txt, or .md lease file.');
+      return;
+    }
+
     if (file.size > 500_000) {
       setInputError('Please upload a plain-text lease file under 500 KB (or a PDF under 10 MB).');
       return;
     }
     try {
-      const text = (await file.text()).slice(0, MAX_PASTE_CHARS);
+      const rawUploaded = await file.text();
+      if (rawUploaded.includes('\x00')) {
+        setInputError('This file looks like binary data rather than readable text. Please upload a .pdf or plain .txt lease.');
+        return;
+      }
+      const text = sanitizeUntrustedDocumentText(rawUploaded).slice(0, MAX_PASTE_CHARS);
       setRawLeaseText(text);
       onSelectSampleId(null);
       setPdfNotice(`Loaded "${file.name}" locally in your browser (zero upload).`);
@@ -294,12 +312,16 @@ export function LeaseWorkspace({
   };
 
   const handleRunRedaction = async () => {
-    const trimmed = rawLeaseText.trim();
+    const sanitized = sanitizeUntrustedDocumentText(rawLeaseText);
+    const trimmed = sanitized.trim();
     if (trimmed.length < 40) {
       setInputError(
         'Please paste at least a short lease paragraph, upload a PDF/TXT, or pick a sample lease above.'
       );
       return;
+    }
+    if (trimmed !== rawLeaseText) {
+      setRawLeaseText(trimmed);
     }
     setInputError('');
     setIsRedacting(true);

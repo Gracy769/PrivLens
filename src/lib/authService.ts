@@ -133,6 +133,16 @@ export function formatAuthError(err: unknown): string {
   }
 }
 
+function previewUidForEmail(email: string): string {
+  const normalized = email.trim().toLowerCase();
+  let h = 2166136261;
+  for (let i = 0; i < normalized.length; i += 1) {
+    h ^= normalized.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `preview_${(h >>> 0).toString(36)}`;
+}
+
 export async function signInWithEmail(email: string, password: string): Promise<AuthUser> {
   const cleanEmail = email.trim();
   if (!cleanEmail || !cleanEmail.includes('@')) {
@@ -152,9 +162,9 @@ export async function signInWithEmail(email: string, password: string): Promise<
     }
   }
 
-  // Preview session when Firebase $API_KEY is still unset
+  // Deterministic preview session when Firebase $API_KEY is still unset
   const previewUser: AuthUser = {
-    uid: `preview_${Date.now()}`,
+    uid: previewUidForEmail(cleanEmail),
     email: cleanEmail,
     displayName: cleanEmail.split('@')[0],
     provider: 'preview',
@@ -198,7 +208,7 @@ export async function signUpWithEmail(
   }
 
   const previewUser: AuthUser = {
-    uid: `preview_${Date.now()}`,
+    uid: previewUidForEmail(cleanEmail),
     email: cleanEmail,
     displayName: cleanName,
     provider: 'preview',
@@ -251,7 +261,7 @@ export async function signInWithGoogleAccount(): Promise<AuthUser> {
   }
 
   const previewUser: AuthUser = {
-    uid: `preview_google_${Date.now()}`,
+    uid: previewUidForEmail('demo.renter@gmail.com'),
     email: 'demo.renter@gmail.com',
     displayName: 'Google Demo Renter',
     provider: 'preview',

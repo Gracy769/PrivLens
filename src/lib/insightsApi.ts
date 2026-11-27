@@ -109,6 +109,17 @@ export async function saveLeaseToVault(
   });
 }
 
+export async function updateSavedLeaseInVault(
+  user: AuthUser,
+  leaseId: string,
+  patch: { label?: string; monthlyExtras?: number }
+): Promise<{ lease: SavedAnonymizedLease }> {
+  return authedFetch(user, `/api/insights/leases/${encodeURIComponent(leaseId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
 export async function deleteLeaseFromVault(
   user: AuthUser,
   leaseId: string

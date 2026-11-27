@@ -34,6 +34,35 @@ const memoryLeases = new Map<string, SavedAnonymizedLease[]>();
 const memoryAiCache = new Map<string, { responseJson: unknown; expiresAtMs: number; hitCount: number }>();
 
 const MAX_SAVED_LEASES_PER_USER = 20;
+const MAX_PREVIEW_USERS = 200;
+
+function boundMapSize<K, V>(map: Map<K, V>, max: number): void {
+  if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+function mapLeaseRow(r: Record<string, unknown>): SavedAnonymizedLease {
+  return {
+    id: String(r.id),
+    userId: String(r.user_id),
+    label: String(r.label),
+    region: (r.region as SavedAnonymizedLease['region']) || 'general',
+    currencySymbol: String(r.currency_symbol || '$'),
+    monthlyRent: Number(r.monthly_rent) || 0,
+    securityDeposit: Number(r.security_deposit) || 0,
+    monthlyExtras: Number(r.monthly_extras) || 0,
+    leaseTermMonths: Number(r.lease_term_months) || 12,
+    noticePeriodDays: Number(r.notice_period_days) || 30,
+    lateFeePercent: Number(r.late_fee_percent) || 0,
+    hasAutoRenewal: Boolean(r.has_auto_renewal),
+    flagCount: Number(r.flag_count) || 0,
+    highFlagCount: Number(r.high_flag_count) || 0,
+    facts: r.anonymized_facts as SavedAnonymizedLease['facts'],
+    createdAt: new Date(String(r.created_at)).toISOString(),
+  };
+}
 
 export async function getRenterProfile(
   userId: string,
@@ -95,6 +124,7 @@ export async function getRenterProfile(
     defaultAnnualIncreasePct: 5,
     updatedAt: new Date().toISOString(),
   };
+  boundMapSize(memoryProfiles, MAX_PREVIEW_USERS);
   memoryProfiles.set(userId, created);
   return created;
 }
@@ -147,6 +177,9 @@ export async function upsertRenterProfile(profile: RenterProfile): Promise<Rente
     return clean;
   }
 
+  if (!memoryProfiles.has(clean.userId)) {
+    boundMapSize(memoryProfiles, MAX_PREVIEW_USERS);
+  }
   memoryProfiles.set(clean.userId, clean);
   return clean;
 }
@@ -178,24 +211,7 @@ export async function listSavedLeases(userId: string): Promise<SavedAnonymizedLe
       LIMIT ${MAX_SAVED_LEASES_PER_USER}
     `;
 
-    return (rows as Array<Record<string, unknown>>).map((r) => ({
-      id: String(r.id),
-      userId: String(r.user_id),
-      label: String(r.label),
-      region: (r.region as SavedAnonymizedLease['region']) || 'general',
-      currencySymbol: String(r.currency_symbol || '$'),
-      monthlyRent: Number(r.monthly_rent) || 0,
-      securityDeposit: Number(r.security_deposit) || 0,
-      monthlyExtras: Number(r.monthly_extras) || 0,
-      leaseTermMonths: Number(r.lease_term_months) || 12,
-      noticePeriodDays: Number(r.notice_period_days) || 30,
-      lateFeePercent: Number(r.late_fee_percent) || 0,
-      hasAutoRenewal: Boolean(r.has_auto_renewal),
-      flagCount: Number(r.flag_count) || 0,
-      highFlagCount: Number(r.high_flag_count) || 0,
-      facts: r.anonymized_facts as SavedAnonymizedLease['facts'],
-      createdAt: new Date(String(r.created_at)).toISOString(),
-    }));
+    return (rows as Array<Record<string, unknown>>).map(mapLeaseRow);
   }
 
   return [...(memoryLeases.get(userId) ?? [])];
@@ -264,27 +280,77 @@ export async function saveAnonymizedLease(
         ${factsJson}::jsonb,
         NOW()
       )
-      ON CONFLICT (id) DO UPDATE SET
-        label = EXCLUDED.label,
-        monthly_rent = EXCLUDED.monthly_rent,
-        security_deposit = EXCLUDED.security_deposit,
-        monthly_extras = EXCLUDED.monthly_extras,
-        lease_term_months = EXCLUDED.lease_term_months,
-        notice_period_days = EXCLUDED.notice_period_days,
-        late_fee_percent = EXCLUDED.late_fee_percent,
-        has_auto_renewal = EXCLUDED.has_auto_renewal,
-        flag_count = EXCLUDED.flag_count,
-        high_flag_count = EXCLUDED.high_flag_count,
-        anonymized_facts = EXCLUDED.anonymized_facts
-      WHERE saved_anonymized_leases.user_id = ${userId}
     `;
     return cleanLease;
   }
 
+  if (!memoryLeases.has(userId)) {
+    boundMapSize(memoryLeases, MAX_PREVIEW_USERS);
+  }
   const existing = memoryLeases.get(userId) ?? [];
   const filtered = existing.filter((l) => l.id !== cleanLease.id);
   memoryLeases.set(userId, [cleanLease, ...filtered].slice(0, MAX_SAVED_LEASES_PER_USER));
   return cleanLease;
+}
+
+export async function updateSavedLease(
+  userId: string,
+  leaseId: string,
+  patch: { label?: string; monthlyExtras?: number }
+): Promise<SavedAnonymizedLease | null> {
+  const cleanLabel =
+    typeof patch.label === 'string' && patch.label.trim()
+      ? patch.label.trim().slice(0, 100)
+      : undefined;
+  const cleanExtras =
+    typeof patch.monthlyExtras === 'number' && Number.isFinite(patch.monthlyExtras)
+      ? Math.max(0, Math.min(50000, Math.round(patch.monthlyExtras)))
+      : undefined;
+
+  const sql = getNeonSql();
+  if (sql) {
+    const rows = await sql`
+      UPDATE saved_anonymized_leases
+      SET
+        label = COALESCE(${cleanLabel ?? null}, label),
+        monthly_extras = COALESCE(${cleanExtras ?? null}, monthly_extras)
+      WHERE id = ${leaseId} AND user_id = ${userId}
+      RETURNING
+        id,
+        user_id,
+        label,
+        region,
+        currency_symbol,
+        monthly_rent,
+        security_deposit,
+        monthly_extras,
+        lease_term_months,
+        notice_period_days,
+        late_fee_percent,
+        has_auto_renewal,
+        flag_count,
+        high_flag_count,
+        anonymized_facts,
+        created_at
+    `;
+    if (rows.length === 0) return null;
+    return mapLeaseRow(rows[0] as Record<string, unknown>);
+  }
+
+  const existing = memoryLeases.get(userId) ?? [];
+  let updated: SavedAnonymizedLease | null = null;
+  const next = existing.map((lease) => {
+    if (lease.id !== leaseId) return lease;
+    updated = {
+      ...lease,
+      label: cleanLabel ?? lease.label,
+      monthlyExtras: cleanExtras ?? lease.monthlyExtras,
+    };
+    return updated;
+  });
+  if (!updated) return null;
+  memoryLeases.set(userId, next);
+  return updated;
 }
 
 export async function deleteSavedLease(userId: string, leaseId: string): Promise<boolean> {
@@ -306,7 +372,7 @@ export async function deleteSavedLease(userId: string, leaseId: string): Promise
 }
 
 // =============================================================================
-// Tier-2 Shared AI Cache (Neon `ai_response_cache` with TTL)
+// Tier-2 Shared AI Cache (Neon `ai_response_cache` with TTL + Auto-Pruning)
 // =============================================================================
 export async function getCachedAiResponse<T>(cacheKey: string): Promise<T | null> {
   const sql = getNeonSql();
@@ -367,6 +433,11 @@ export async function setCachedAiResponse(
         response_json = EXCLUDED.response_json,
         expires_at = EXCLUDED.expires_at
     `;
+
+    // Probabilistic garbage collection (~5% of writes) to keep expired cache rows trimmed
+    if (Math.random() < 0.05) {
+      await sql`DELETE FROM ai_response_cache WHERE expires_at < NOW()`.catch(() => {});
+    }
     return;
   }
 

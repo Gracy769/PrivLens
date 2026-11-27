@@ -301,3 +301,141 @@ export function compareTwoLeases(
 export function formatMoney(amount: number, currencySymbol = '$'): string {
   return `${currencySymbol}${Math.round(amount).toLocaleString()}`;
 }
+
+export interface RoommateSplitResult {
+  roommateCount: number;
+  perPersonMonthly: number;
+  perPersonDayOneCash: number;
+  perPersonAnnualOutlay: number;
+  perPersonLateFeeRisk: number;
+}
+
+export function splitBreakdownByRoommates(
+  breakdown: CostBreakdown,
+  roommateCount: number
+): RoommateSplitResult {
+  const count = Math.max(1, Math.min(6, Math.round(roommateCount || 1)));
+  return {
+    roommateCount: count,
+    perPersonMonthly: Math.round(breakdown.effectiveMonthlyCost / count),
+    perPersonDayOneCash: Math.round(breakdown.dayOneMoveInCash / count),
+    perPersonAnnualOutlay: Math.round(breakdown.annualTotalOutlay / count),
+    perPersonLateFeeRisk: Math.round(breakdown.oneLateFeeRisk / count),
+  };
+}
+
+export function computeNoticeCutoffDate(
+  moveInDateIso: string,
+  leaseTermMonths: number,
+  noticePeriodDays: number
+): { leaseEndDate: Date; noticeCutoffDate: Date } | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(moveInDateIso)) return null;
+  const [y, m, d] = moveInDateIso.split('-').map(Number);
+  const start = new Date(Date.UTC(y, m - 1, d));
+  if (Number.isNaN(start.getTime())) return null;
+
+  const months = Math.max(1, Math.min(36, Math.round(leaseTermMonths || 12)));
+  const end = new Date(Date.UTC(y, m - 1 + months, d));
+  const noticeDays = Math.max(0, Math.min(180, Math.round(noticePeriodDays || 30)));
+  const cutoff = new Date(end.getTime() - noticeDays * 24 * 60 * 60 * 1000);
+  return { leaseEndDate: end, noticeCutoffDate: cutoff };
+}
+
+function formatIcsDateUtc(date: Date): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(date.getUTCDate()).padStart(2, '0');
+  return `${y}${m}${d}`;
+}
+
+function escapeIcsText(text: string): string {
+  return text
+    .replace(/\\/g, '\\\\')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,')
+    .replace(/\r?\n/g, '\\n');
+}
+
+export function buildNoticeCutoffIcs(params: {
+  leaseLabel: string;
+  moveInDateIso: string;
+  leaseTermMonths: number;
+  noticePeriodDays: number;
+  hasAutoRenewal: boolean;
+}): string | null {
+  const dates = computeNoticeCutoffDate(
+    params.moveInDateIso,
+    params.leaseTermMonths,
+    params.noticePeriodDays
+  );
+  if (!dates) return null;
+
+  const { leaseEndDate, noticeCutoffDate } = dates;
+  const nextDay = new Date(noticeCutoffDate.getTime() + 24 * 60 * 60 * 1000);
+  const cleanLabel = params.leaseLabel.trim().slice(0, 80) || 'Apartment Lease';
+  const summary = `PrivLens: Written Lease Notice Cutoff — ${cleanLabel}`;
+  const description = params.hasAutoRenewal
+    ? `Auto-renewal protection reminder: submit written non-renewal notice at least ${params.noticePeriodDays} days before your lease ends (${formatIcsDateUtc(leaseEndDate)}). General informational reminder from PrivLens.`
+    : `Lease notice window reminder: notify your landlord in writing at least ${params.noticePeriodDays} days before your lease ends (${formatIcsDateUtc(leaseEndDate)}). General informational reminder from PrivLens.`;
+
+  const dtStamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+  const uid = `privlens-notice-${formatIcsDateUtc(noticeCutoffDate)}-${cleanLabel
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .slice(0, 24)}@privlens.app`;
+
+  return [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//PrivLens//Renter Insights Vault//EN',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    `UID:${uid}`,
+    `DTSTAMP:${dtStamp}`,
+    `DTSTART;VALUE=DATE:${formatIcsDateUtc(noticeCutoffDate)}`,
+    `DTEND;VALUE=DATE:${formatIcsDateUtc(nextDay)}`,
+    `SUMMARY:${escapeIcsText(summary)}`,
+    `DESCRIPTION:${escapeIcsText(description)}`,
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    'TRIGGER:-P7D',
+    `DESCRIPTION:${escapeIcsText(`7 days until lease notice cutoff for ${cleanLabel}`)}`,
+    'END:VALARM',
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ].join('\r\n');
+}
+
+export function buildNegotiationBriefLetter(
+  brief: NegotiationBrief,
+  leaseLabel: string
+): { subject: string; body: string } {
+  const cleanLabel = leaseLabel.trim().slice(0, 80) || 'Apartment Lease';
+  const subject = `Questions Before Signing — ${cleanLabel}`;
+  const bullets = brief.talkingPoints
+    .map(
+      (tp, i) =>
+        `${i + 1}. ${tp.topic} (${tp.currentTerm}): ${tp.suggestedAsk}`
+    )
+    .join('\n');
+
+  const body = [
+    'Hello [Landlord / Property Manager Name],',
+    '',
+    `Thank you for sharing the lease agreement for ${cleanLabel}. I am excited about the unit and hope to finalize everything smoothly.`,
+    '',
+    'Before signing, could we clarify or confirm the following items in writing?',
+    '',
+    bullets || '1. Confirming all recurring monthly charges and move-out deposit return timelines.',
+    '',
+    `Additionally, regarding renewal timing: ${brief.renewalWatchout}`,
+    '',
+    'Thank you for your time and help — I look forward to your reply.',
+    '',
+    'Best regards,',
+    '[Your Name]',
+  ].join('\n');
+
+  return { subject, body };
+}

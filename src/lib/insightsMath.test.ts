@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildNegotiationBriefLetter,
+  buildNoticeCutoffIcs,
   compareTwoLeases,
   computeCostBreakdown,
   computeRenewalForecast,
   extractMandatoryExtrasFromFacts,
+  splitBreakdownByRoommates,
+  type NegotiationBrief,
   type SavedAnonymizedLease,
 } from './insightsMath';
 import { extractLeaseFacts } from './leaseAnalyzer';
@@ -123,4 +127,59 @@ test('extractMandatoryExtrasFromFacts parses explicit amenity, trash, and parkin
   assert.equal(extras.length, 3);
   const sum = extras.reduce((acc, item) => acc + item.monthlyAmount, 0);
   assert.equal(sum, 225);
+});
+
+test('splitBreakdownByRoommates divides monthly, Day-1 cash, and annual outlay accurately', () => {
+  const lease = makeSampleSavedLease({
+    monthlyRent: 2400,
+    monthlyExtras: 120,
+    securityDeposit: 2400,
+    lateFeePercent: 10,
+  });
+  const breakdown = computeCostBreakdown(lease);
+  const split3 = splitBreakdownByRoommates(breakdown, 3);
+  assert.equal(split3.roommateCount, 3);
+  assert.equal(split3.perPersonMonthly, 840);
+  assert.equal(split3.perPersonDayOneCash, 1640);
+  assert.equal(split3.perPersonLateFeeRisk, 80);
+});
+
+test('buildNoticeCutoffIcs generates valid RFC 5545 calendar reminder with 7-day alarm', () => {
+  const ics = buildNoticeCutoffIcs({
+    leaseLabel: 'Harborview 1BR',
+    moveInDateIso: '2026-09-01',
+    leaseTermMonths: 12,
+    noticePeriodDays: 60,
+    hasAutoRenewal: true,
+  });
+  assert.ok(ics);
+  assert.ok(ics.includes('BEGIN:VCALENDAR'));
+  assert.ok(ics.includes('DTSTART;VALUE=DATE:20270703'));
+  assert.ok(ics.includes('TRIGGER:-P7D'));
+  assert.ok(ics.includes('Harborview 1BR'));
+});
+
+test('buildNegotiationBriefLetter formats Gemini talking points into a polite landlord email', () => {
+  const brief: NegotiationBrief = {
+    headline: 'Review recurring monthly fees.',
+    estimatedAnnualSavings: 540,
+    currencySymbol: '$',
+    talkingPoints: [
+      {
+        topic: 'Monthly Amenity Fee',
+        currentTerm: '$45/month',
+        suggestedAsk: 'Could we waive the monthly amenity fee for a 12-month lease?',
+        potentialImpact: 'Saves $540/yr',
+      },
+    ],
+    renewalWatchout: 'Submit notice 30 days before Day 360.',
+    disclaimer: 'General info only.',
+    modelUsed: 'gemini-4-hydrogen',
+    cached: false,
+    cacheLayer: 'live',
+  };
+  const letter = buildNegotiationBriefLetter(brief, 'Harborview 1BR');
+  assert.ok(letter.subject.includes('Harborview 1BR'));
+  assert.ok(letter.body.includes('Monthly Amenity Fee'));
+  assert.ok(letter.body.includes('waive the monthly amenity fee'));
 });

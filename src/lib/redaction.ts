@@ -4,7 +4,10 @@ import type {
   RedactionSource,
   RedactionSpan,
 } from '../types/lease';
-import { filterFalsePositiveNanoEntities } from './nanoEngine';
+import {
+  filterFalsePositiveNanoEntities,
+  sanitizeUntrustedDocumentText,
+} from './nanoEngine';
 
 interface CandidateSpan {
   start: number;
@@ -379,19 +382,24 @@ export function auditPayloadForLeaks(
   spans: RedactionSpan[]
 ): LeakAuditResult {
   const leaks: string[] = [];
-  const lowerPayload = payloadJson.toLowerCase();
+  // Normalize raw and JSON-escaped invisible Unicode chars (zero-width spaces, bidi overrides, soft hyphens)
+  // so obfuscated PII like "123\u200B-45-6789" can never slip past regex or span checks.
+  const normalizedPayload = sanitizeUntrustedDocumentText(
+    payloadJson.replace(/\\u(?:00ad|200[b-f]|202[a-e]|206[0-f]|feff)/gi, '')
+  );
+  const lowerPayload = normalizedPayload.toLowerCase();
 
   // Check active redacted original values against outbound JSON
   for (const span of spans) {
     if (!span.active) continue;
-    const orig = span.original.trim();
+    const orig = sanitizeUntrustedDocumentText(span.original).trim();
     if (orig.length >= 4) {
       if (lowerPayload.includes(orig.toLowerCase())) {
         leaks.push(`Redacted ${span.category} value appeared in payload`);
       }
     } else if (orig.length === 3 && /^[A-Za-z]{3}$/.test(orig)) {
       const wb = new RegExp(`\\b${escapeRegex(orig)}\\b`, 'i');
-      if (wb.test(payloadJson)) {
+      if (wb.test(normalizedPayload)) {
         leaks.push(`Redacted ${span.category} value appeared in payload`);
       }
     }
@@ -403,7 +411,7 @@ export function auditPayloadForLeaks(
         const surname = words[words.length - 1];
         if (!SURNAME_STOPWORDS.has(surname.toLowerCase())) {
           const surnameRegex = new RegExp(`\\b${escapeRegex(surname)}\\b`, 'i');
-          if (surnameRegex.test(payloadJson)) {
+          if (surnameRegex.test(normalizedPayload)) {
             leaks.push(`Redacted NAME surname appeared in payload`);
           }
         }
@@ -413,34 +421,38 @@ export function auditPayloadForLeaks(
 
   // Deterministic pattern check on outbound JSON
   if (
-    /\b\d{3}[-\s]\d{2}[-\s]\d{4}\b/.test(payloadJson) ||
-    /\b[A-Z]{2}[ \t]?\d{2}[ \t]?\d{2}[ \t]?\d{2}[ \t]?[A-D]\b/.test(payloadJson)
+    /\b\d{3}[-\s]\d{2}[-\s]\d{4}\b/.test(normalizedPayload) ||
+    /\b[A-Z]{2}[ \t]?\d{2}[ \t]?\d{2}[ \t]?\d{2}[ \t]?[A-D]\b/.test(normalizedPayload)
   ) {
     leaks.push('SSN or national ID pattern detected in outbound payload');
   }
-  if (/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/.test(payloadJson)) {
+  if (/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/.test(normalizedPayload)) {
     leaks.push('Email address detected in outbound payload');
   }
   if (
     /(?:\+?1[\s.-]?)?(?:\(\d{3}\)|\b\d{3})[\s.-]\d{3}[\s.-]\d{4}\b|\+\d{1,3}[\s.-]?(?:\(0\)[\s.-]?)?\d{2,5}[\s.-]\d{3,6}(?:[\s.-]\d{2,5}){0,2}\b/.test(
-      payloadJson
+      normalizedPayload
     )
   ) {
     leaks.push('Phone number detected in outbound payload');
   }
   if (
     /\b(?:Acct|Account|Routing|IBAN|DL|Driver'?s?\s*License)(?:[ \t]+(?:for[ \t]+[A-Za-z]+|No\.?|Number))?[ \t]*[:#]?[ \t]*(?=[A-Z0-9-]*\d)[A-Z0-9-]{6,20}\b/i.test(
-      payloadJson
+      normalizedPayload
     )
   ) {
     leaks.push('Account or license number detected in outbound payload');
   }
-  if (/\b(?:DOB|Date[ \t]+of[ \t]+Birth)[ \t]*[:#]?[ \t]*\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/i.test(payloadJson)) {
+  if (
+    /\b(?:DOB|Date[ \t]+of[ \t]+Birth)[ \t]*[:#]?[ \t]*\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/i.test(
+      normalizedPayload
+    )
+  ) {
     leaks.push('Date of birth detected in outbound payload');
   }
   if (
     /\b\d{1,6}[ \t]+[A-Za-z0-9.'-]+(?:[ \t]+[A-Za-z0-9.'-]+){0,3}[ \t]+(?:Avenue|Ave\.?|Street|St\.?|Road|Rd\.?|Boulevard|Blvd\.?|Terrace|Ter\.?|Lane|Ln\.?|Drive|Dr\.?|Court|Ct\.?|Way|Place|Pl\.?|Parkway|Pkwy\.?|Crescent|Close|Mews)\b/i.test(
-      payloadJson
+      normalizedPayload
     )
   ) {
     leaks.push('Street address detected in outbound payload');

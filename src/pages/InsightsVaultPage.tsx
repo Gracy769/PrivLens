@@ -1,23 +1,31 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  CalendarPlus,
   Check,
+  Copy,
   Loader2,
   Lock,
   Plus,
+  Printer,
   RefreshCw,
   ShieldCheck,
   Trash2,
+  Users,
 } from 'lucide-react';
 import type { AuthUser } from '../lib/authService';
 import { SAMPLE_LEASES } from '../data/sampleLeases';
 import { applyRedactions, buildTwoLayerRedactions } from '../lib/redaction';
 import { analyzeFactsLocally, extractLeaseFacts } from '../lib/leaseAnalyzer';
 import {
+  buildNegotiationBriefLetter,
+  buildNoticeCutoffIcs,
   compareTwoLeases,
   computeCostBreakdown,
+  computeNoticeCutoffDate,
   computeRenewalForecast,
   formatMoney,
+  splitBreakdownByRoommates,
   type NegotiationBrief,
   type RenterProfile,
   type SavedAnonymizedLease,
@@ -30,6 +38,7 @@ import {
   requestNegotiationBrief,
   saveLeaseToVault,
   updateRenterProfile,
+  updateSavedLeaseInVault,
 } from '../lib/insightsApi';
 import { InsightSticker } from '../components/InsightStickers';
 import {
@@ -68,10 +77,21 @@ export function InsightsVaultPage({
   // Sample seeding state
   const [seedingSamples, setSeedingSamples] = useState(false);
 
-  // Gemini 4 Hydrogen Brief state
+  // Gemini 4 Hydrogen Brief state + client-side cache per lease/increase
+  const briefCacheRef = useRef<Map<string, NegotiationBrief>>(new Map());
   const [brief, setBrief] = useState<NegotiationBrief | null>(null);
   const [loadingBrief, setLoadingBrief] = useState(false);
   const [briefError, setBriefError] = useState('');
+  const [copiedBriefEmail, setCopiedBriefEmail] = useState(false);
+
+  // Roommate split & notice cutoff calendar controls
+  const [roommateCount, setRoommateCount] = useState<number>(1);
+  const [moveInDateIso, setMoveInDateIso] = useState<string>(() => {
+    const now = new Date();
+    const nextMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+    return nextMonth.toISOString().slice(0, 10);
+  });
+  const [icsDownloaded, setIcsDownloaded] = useState(false);
 
   const loadVaultData = useCallback(async (activeUser: AuthUser) => {
     setLoading(true);
@@ -127,10 +147,12 @@ export function InsightsVaultPage({
   useEffect(() => {
     if (activeLease) {
       setMonthlyExtrasOverride(activeLease.monthlyExtras || 0);
-      setBrief(null);
+      const cacheKey = `${activeLease.id}:${annualIncreasePct}:${activeLease.monthlyExtras || 0}`;
+      setBrief(briefCacheRef.current.get(cacheKey) ?? null);
       setBriefError('');
+      setCopiedBriefEmail(false);
     }
-  }, [activeLease]);
+  }, [activeLease, annualIncreasePct]);
 
   const effectiveActiveLease = useMemo<SavedAnonymizedLease | null>(() => {
     if (!activeLease) return null;
@@ -168,17 +190,47 @@ export function InsightsVaultPage({
     [effectiveActiveLease, secondaryLease]
   );
 
+  const roommateSplit = useMemo(
+    () => (costBreakdown ? splitBreakdownByRoommates(costBreakdown, roommateCount) : null),
+    [costBreakdown, roommateCount]
+  );
+
+  const cutoffDates = useMemo(
+    () =>
+      effectiveActiveLease
+        ? computeNoticeCutoffDate(
+            moveInDateIso,
+            effectiveActiveLease.leaseTermMonths,
+            effectiveActiveLease.noticePeriodDays
+          )
+        : null,
+    [effectiveActiveLease, moveInDateIso]
+  );
+
   const handleSavePreferences = async () => {
     if (!user || !profile) return;
     setSavingPrefs(true);
     setPrefsSavedNotice(false);
+    setError('');
     try {
       const budget = Math.max(0, Math.min(100000, Math.round(Number(monthlyBudgetInput) || 0)));
-      const res = await updateRenterProfile(user, {
+      const profilePromise = updateRenterProfile(user, {
         targetMonthlyBudget: budget,
         defaultAnnualIncreasePct: annualIncreasePct,
       });
+
+      const leasePatchPromise =
+        activeLease && activeLease.monthlyExtras !== monthlyExtrasOverride
+          ? updateSavedLeaseInVault(user, activeLease.id, {
+              monthlyExtras: monthlyExtrasOverride,
+            })
+          : null;
+
+      const [res, leaseRes] = await Promise.all([profilePromise, leasePatchPromise]);
       setProfile(res.profile);
+      if (leaseRes?.lease) {
+        setLeases((prev) => prev.map((l) => (l.id === leaseRes.lease.id ? leaseRes.lease : l)));
+      }
       setPrefsSavedNotice(true);
       setTimeout(() => setPrefsSavedNotice(false), 2200);
     } catch (err) {
@@ -235,9 +287,12 @@ export function InsightsVaultPage({
     if (!user || !effectiveActiveLease) return;
     setLoadingBrief(true);
     setBriefError('');
+    setCopiedBriefEmail(false);
     try {
       const res = await requestNegotiationBrief(user, effectiveActiveLease, annualIncreasePct);
       setBrief(res.brief);
+      const cacheKey = `${effectiveActiveLease.id}:${annualIncreasePct}:${effectiveActiveLease.monthlyExtras}`;
+      briefCacheRef.current.set(cacheKey, res.brief);
     } catch (err) {
       setBriefError(
         err instanceof Error
@@ -246,6 +301,43 @@ export function InsightsVaultPage({
       );
     } finally {
       setLoadingBrief(false);
+    }
+  };
+
+  const handleDownloadNoticeIcs = () => {
+    if (!effectiveActiveLease) return;
+    const ics = buildNoticeCutoffIcs({
+      leaseLabel: effectiveActiveLease.label,
+      moveInDateIso,
+      leaseTermMonths: effectiveActiveLease.leaseTermMonths,
+      noticePeriodDays: effectiveActiveLease.noticePeriodDays,
+      hasAutoRenewal: effectiveActiveLease.hasAutoRenewal,
+    });
+    if (!ics) return;
+
+    const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `privlens-notice-cutoff-${moveInDateIso}.ics`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setIcsDownloaded(true);
+    setTimeout(() => setIcsDownloaded(false), 2400);
+  };
+
+  const handleCopyBriefEmail = async () => {
+    if (!brief || !effectiveActiveLease) return;
+    const { subject, body } = buildNegotiationBriefLetter(brief, effectiveActiveLease.label);
+    const full = `Subject: ${subject}\n\n${body}`;
+    try {
+      await navigator.clipboard.writeText(full);
+      setCopiedBriefEmail(true);
+      setTimeout(() => setCopiedBriefEmail(false), 2400);
+    } catch {
+      setBriefError('Clipboard permission blocked. Please copy directly from the talking points.');
     }
   };
 
@@ -373,7 +465,17 @@ export function InsightsVaultPage({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5 no-print">
+            {leases.length > 0 && (
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 cursor-pointer rounded-md border border-black/[0.12] bg-white px-3.5 py-2 text-xs font-bold text-[#4A4A4A] hover:border-[#4A4A4A] transition-colors whitespace-nowrap"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                Print Summary
+              </button>
+            )}
             {leases.length < 2 && (
               <button
                 type="button"
@@ -582,6 +684,51 @@ export function InsightsVaultPage({
               </div>
 
               <CostBreakdownVisual breakdown={costBreakdown} />
+
+              {/* Roommate Split Strip */}
+              <div className="rounded-xl border border-black/[0.07] bg-[#FAFAFA] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-2.5">
+                  <Users className="h-4 w-4 text-[#FF0083] shrink-0" />
+                  <span className="text-xs font-bold text-[#4A4A4A]">Split with roommates:</span>
+                  <div className="inline-flex items-center gap-1" role="group" aria-label="Roommate split count">
+                    {[1, 2, 3, 4].map((count) => (
+                      <button
+                        key={count}
+                        type="button"
+                        data-testid={`roommate-split-${count}`}
+                        onClick={() => setRoommateCount(count)}
+                        className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-bold transition-colors ${
+                          roommateCount === count
+                            ? 'bg-[#FF0083] text-white'
+                            : 'bg-white border border-black/[0.12] text-[#4A4A4A] hover:border-[#4A4A4A]'
+                        }`}
+                      >
+                        {count === 1 ? 'Solo' : `${count}x`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {roommateSplit && roommateCount > 1 && (
+                  <div
+                    data-testid="roommate-split-summary"
+                    className="flex flex-wrap items-center gap-4 text-xs text-[#4A4A4A]"
+                  >
+                    <span>
+                      Per person monthly:{' '}
+                      <strong className="font-mono text-[#FF0083] tabular-nums">
+                        {formatMoney(roommateSplit.perPersonMonthly, costBreakdown.currencySymbol)}/mo
+                      </strong>
+                    </span>
+                    <span>
+                      Day-1 move-in share:{' '}
+                      <strong className="font-mono text-[#0B9E83] tabular-nums">
+                        {formatMoney(roommateSplit.perPersonDayOneCash, costBreakdown.currencySymbol)}
+                      </strong>
+                    </span>
+                  </div>
+                )}
+              </div>
             </section>
 
             {/* 2. 3-Year Rent & Renewal Prediction Curve */}
@@ -604,6 +751,54 @@ export function InsightsVaultPage({
               </div>
 
               <RenewalForecastVisual forecast={renewalForecast} />
+
+              {/* Calendar Reminder Bar (.ics export — 100% client-side) */}
+              <div className="rounded-xl border border-[#14D8B4]/35 bg-[#F4FEFA] p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 no-print">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label htmlFor="move-in-date" className="text-xs font-bold text-[#4A4A4A]">
+                    Move-in date:
+                  </label>
+                  <input
+                    id="move-in-date"
+                    type="date"
+                    value={moveInDateIso}
+                    onChange={(e) => setMoveInDateIso(e.target.value)}
+                    className="rounded-md border border-black/[0.14] bg-white px-2.5 py-1.5 text-xs font-mono font-semibold text-[#4A4A4A] focus:border-[#0B9E83] focus:outline-none"
+                  />
+                  {cutoffDates && (
+                    <span className="text-xs text-[#4A4A4A]">
+                      Written notice deadline:{' '}
+                      <strong className="font-mono text-[#FF0083]">
+                        {cutoffDates.noticeCutoffDate.toLocaleDateString('en-US', {
+                          month: 'short',
+                          day: 'numeric',
+                          year: 'numeric',
+                          timeZone: 'UTC',
+                        })}
+                      </strong>
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleDownloadNoticeIcs}
+                  data-testid="download-ics-btn"
+                  className="inline-flex items-center justify-center gap-1.5 cursor-pointer rounded-md border border-[#0B9E83] bg-white px-3.5 py-2 text-xs font-bold text-[#0B9E83] hover:bg-[#E7FBF4] transition-colors whitespace-nowrap shrink-0"
+                >
+                  {icsDownloaded ? (
+                    <>
+                      <Check className="h-3.5 w-3.5" />
+                      Calendar Alert Saved (.ics)
+                    </>
+                  ) : (
+                    <>
+                      <CalendarPlus className="h-3.5 w-3.5" />
+                      Add Cutoff Alert (.ics)
+                    </>
+                  )}
+                </button>
+              </div>
             </section>
 
             {/* 3. Server-Side Gemini 4 Hydrogen Negotiation & Savings Brief (2-Tier Neon Cached) */}
@@ -696,9 +891,29 @@ export function InsightsVaultPage({
                     </div>
                   )}
 
-                  <p className="text-xs text-[#636363]">
-                    <strong className="text-[#4A4A4A]">Renewal watch-out:</strong> {brief.renewalWatchout}
-                  </p>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                    <p className="text-xs text-[#636363]">
+                      <strong className="text-[#4A4A4A]">Renewal watch-out:</strong> {brief.renewalWatchout}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleCopyBriefEmail}
+                      data-testid="copy-brief-email-btn"
+                      className="inline-flex items-center justify-center gap-1.5 cursor-pointer rounded-md border border-black/[0.14] bg-white px-3.5 py-2 text-xs font-bold text-[#4A4A4A] hover:border-[#FF0083] hover:text-[#FF0083] transition-colors whitespace-nowrap shrink-0 no-print"
+                    >
+                      {copiedBriefEmail ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-[#0B9E83]" />
+                          Landlord Email Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          Copy Negotiation Email
+                        </>
+                      )}
+                    </button>
+                  </div>
                   <p className="flex items-center gap-2 text-xs text-[#7A7A7A]">
                     <ShieldCheck className="h-3.5 w-3.5 text-[#14D8B4] shrink-0" />
                     {brief.disclaimer}

@@ -73,6 +73,36 @@ export function hashString(input: string): string {
 }
 
 /**
+ * Strips invisible Unicode characters (zero-width spaces, soft hyphens, BOM,
+ * bidirectional overrides) and unsafe C0/C1 control characters from untrusted
+ * PDF/TXT uploads so hidden text cannot evade PII redaction or smuggle
+ * prompt-injection payloads.
+ */
+export function sanitizeUntrustedDocumentText(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, '');
+}
+
+/**
+ * Neutralizes XML prompt-boundary tags and chat-template control tokens inside
+ * untrusted document excerpts so a malicious PDF/TXT cannot break out of
+ * structured prompt fences.
+ */
+export function escapePromptBoundaryTags(text: string): string {
+  if (!text) return '';
+  return sanitizeUntrustedDocumentText(text)
+    .replace(
+      /<\/?\s*(?:UNTRUSTED_LEASE_TEXT|UNTRUSTED_LEASE_FACTS_JSON|ANONYMIZED_LEASE_METRICS|SYSTEM|ASSISTANT|USER)\s*>/gi,
+      '[document-tag]'
+    )
+    .replace(/<\|[^|]{1,32}\|>/g, '[control-token]')
+    .replace(/<<\/?SYS>>|\[\/?INST\]/gi, '[control-token]');
+}
+
+/**
  * Lightweight bounded LRU cache with optional TTL and hit/miss counters.
  * Used for Nano availability, Stage 1 redactions, Stage 2 verdicts, and TTS audio.
  */
@@ -315,6 +345,7 @@ export const NANO_PII_JSON_SCHEMA = {
 } as const;
 
 export function buildStage1PiiPrompt(chunkText: string): string {
+  const safeChunk = escapePromptBoundaryTags(chunkText);
   return `Example input:
 "Landlord: Oakridge LLC. Tenant: Samira Ali at 55 Pine St, Apt 4, Austin, TX 78701. Rent is $1,900/mo due in 30 days. Email: samira@demo.test."
 Example output:
@@ -322,7 +353,7 @@ Example output:
 
 Now extract PII from this untrusted lease excerpt:
 <UNTRUSTED_LEASE_TEXT>
-${chunkText}
+${safeChunk}
 </UNTRUSTED_LEASE_TEXT>
 JSON array:`;
 }
@@ -350,6 +381,7 @@ export function buildStage2VerdictPrompt(facts: AnonymizedLeaseFacts): string {
   const languageName = LANGUAGE_NAMES[facts.language];
   const regionLabel = REGION_LABELS[facts.region] ?? REGION_LABELS.general;
   const noFlagsCopy = NO_FLAGS_TEXT[facts.language];
+  const safeFactsJson = escapePromptBoundaryTags(JSON.stringify(facts));
 
   return `TASK:
 - Write ALL natural-language values in ${languageName}.
@@ -358,7 +390,7 @@ export function buildStage2VerdictPrompt(facts: AnonymizedLeaseFacts): string {
 - Copy each "quotedClause" verbatim from "anonymizedClauses[].redactedExcerpt" below.
 
 <UNTRUSTED_LEASE_FACTS_JSON>
-${JSON.stringify(facts)}
+${safeFactsJson}
 </UNTRUSTED_LEASE_FACTS_JSON>
 
 Return ONLY valid JSON:`;

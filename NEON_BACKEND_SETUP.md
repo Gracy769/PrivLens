@@ -89,3 +89,24 @@ SELECT user_id, display_name, target_monthly_budget, updated_at FROM renter_prof
 SELECT id, label, monthly_rent, security_deposit, flag_count FROM saved_anonymized_leases;
 SELECT task_type, model_name, hit_count, expires_at FROM ai_response_cache;
 ```
+
+---
+
+## 6. Deploying Live to Cloudflare Pages (Ready Out of the Box)
+
+This repository includes a matching Cloudflare Pages Functions edge backend (`functions/api/[[route]].ts`) and HTTP security headers (`public/_headers`) so all `/api/insights/*` endpoints run natively on Cloudflare alongside the Vite frontend.
+
+1. In **Cloudflare Dashboard → Workers & Pages → Create → Pages**, connect your repository.
+2. Configure build settings:
+   - **Build command:** `npm run build`
+   - **Build output directory:** `dist`
+3. Add these **Environment Variables / Secrets** in Cloudflare Pages Settings:
+   - **Server Secrets (Cloudflare Pages Functions):**
+     - `DATABASE_URL` — Neon pooled PostgreSQL connection string (`?sslmode=require`)
+     - `GEMINI_API_KEY` — Server-side Google Gemini API key
+     - `FIREBASE_WEB_API_KEY` — Firebase Web API key (strictly enforces verified Firebase Auth ID tokens on all `/api/insights/*` routes and disables preview session minting)
+   - **Frontend Build Variables (Vite):**
+     - `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`
+     - `VITE_RECAPTCHA_ENTERPRISE_SITE_KEY` *(optional — enables Firebase App Check)*
+4. Deploy and check `GET https://<your-domain>/api/health` to confirm:
+   `{"ok":true,"runtime":"cloudflare_pages_functions","storage":"neon_postgres","authMode":"firebase_verified","geminiConfigured":true}`

@@ -4,6 +4,8 @@
  * keeping the initial bundle lean and working offline under strict CSP.
  */
 
+import { sanitizeUntrustedDocumentText } from './nanoEngine';
+
 const MAX_PDF_BYTES = 10 * 1024 * 1024; // 10 MB
 const MAX_PDF_PAGES = 40;
 const MAX_EXTRACTED_CHARS = 120_000;
@@ -84,7 +86,9 @@ export async function extractTextFromPdfFile(
     await loadingTask.destroy();
   }
 
-  const combined = pageTexts.join('\n\n').slice(0, MAX_EXTRACTED_CHARS).trim();
+  const combined = sanitizeUntrustedDocumentText(pageTexts.join('\n\n'))
+    .slice(0, MAX_EXTRACTED_CHARS)
+    .trim();
   if (combined.length < 25) {
     throw new Error(
       'This PDF appears to be a scanned image with no selectable text layer. Please copy/paste the text or run OCR on your device first.'
