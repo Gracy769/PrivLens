@@ -30,9 +30,12 @@ import {
 import {
   clearAllStoredData,
   loadSavedSummaries,
+  loadUserPreferences,
   saveOptInSummary,
+  saveUserPreferences,
   type SavedAnonymizedSummary,
 } from '../lib/storage';
+import { extractTextFromPdfFile } from '../lib/pdfExtractor';
 import { ApproveBeforeSendPanel } from './ApproveBeforeSendPanel';
 import { AnalysisReportPanel } from './AnalysisReportPanel';
 import type {
@@ -40,14 +43,20 @@ import type {
   HybridCapabilities,
   InferenceOrigin,
   LanguageCode,
+  LeaseCheckFlag,
   PiiCategory,
   RedactionSpan,
   RegionCode,
 } from '../types/lease';
 
+const MAX_PASTE_CHARS = 120_000;
+
 interface LeaseWorkspaceProps {
+  userId?: string | null;
   selectedSampleId: string | null;
   onSelectSampleId: (id: string | null) => void;
+  onDraftEmailFromFlags?: (flags: LeaseCheckFlag[], language: LanguageCode) => void;
+  onSaveToInsights?: (report: AnalysisReport) => Promise<void> | void;
 }
 
 type Step = 1 | 2 | 3;
@@ -68,14 +77,20 @@ const REGIONS: Array<{ code: RegionCode; label: string }> = [
 ];
 
 export function LeaseWorkspace({
+  userId,
   selectedSampleId,
   onSelectSampleId,
+  onDraftEmailFromFlags,
+  onSaveToInsights,
 }: LeaseWorkspaceProps) {
   const [step, setStep] = useState<Step>(1);
   const [language, setLanguage] = useState<LanguageCode>('en');
   const [region, setRegion] = useState<RegionCode>('general');
   const [rawLeaseText, setRawLeaseText] = useState<string>('');
   const [inputError, setInputError] = useState<string>('');
+  const [pdfNotice, setPdfNotice] = useState<string>('');
+  const [isReadingFile, setIsReadingFile] = useState<boolean>(false);
+  const [isDragOver, setIsDragOver] = useState<boolean>(false);
   const [simulateOffline, setSimulateOffline] = useState<boolean>(false);
 
   // Hybrid AI capability state
@@ -92,6 +107,9 @@ export function LeaseWorkspace({
 
   // Stage 1 Redaction State
   const [isRedacting, setIsRedacting] = useState<boolean>(false);
+  const [chunkProgressText, setChunkProgressText] = useState<string>('');
+  const [hasCompletedStage1, setHasCompletedStage1] = useState<boolean>(false);
+  const [stage1ExternalRequests, setStage1ExternalRequests] = useState<number>(0);
   const [spans, setSpans] = useState<RedactionSpan[]>([]);
   const [stage1Source, setStage1Source] = useState<InferenceOrigin>('LOCAL_FALLBACK');
   const [nanoEntityCount, setNanoEntityCount] = useState<number>(0);
@@ -109,6 +127,21 @@ export function LeaseWorkspace({
   const [deleteToast, setDeleteToast] = useState<string>('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Restore saved language/region preferences when signed in
+  useEffect(() => {
+    const saved = loadUserPreferences(userId);
+    if (saved) {
+      setLanguage(saved.language);
+      setRegion(saved.region);
+    }
+  }, [userId]);
+
+  useEffect(() => {
+    if (userId) {
+      saveUserPreferences({ language, region }, userId);
+    }
+  }, [userId, language, region]);
 
   // Detect browser / Firebase hybrid capabilities on mount and offline toggle
   useEffect(() => {
@@ -136,9 +169,11 @@ export function LeaseWorkspace({
     if (selectedSampleId === 'custom') {
       setRawLeaseText('');
       setStep(1);
+      setHasCompletedStage1(false);
       setSpans([]);
       setReport(null);
       setInputError('');
+      setPdfNotice('');
       return;
     }
     const found = SAMPLE_LEASES.find((l) => l.id === selectedSampleId);
@@ -146,46 +181,103 @@ export function LeaseWorkspace({
       setRawLeaseText(found.content);
       setRegion(found.defaultRegion);
       setStep(1);
+      setHasCompletedStage1(false);
       setSpans([]);
       setReport(null);
       setInputError('');
+      setPdfNotice('');
     }
   }, [selectedSampleId]);
 
   // Derived redacted text, structured facts JSON, and leak audit
+  // Gated on step >= 2 so typing in Step 1 stays instant even on 20-page leases!
   const redactedText = useMemo(
-    () => applyRedactions(rawLeaseText, spans),
-    [rawLeaseText, spans]
+    () => (step >= 2 ? applyRedactions(rawLeaseText, spans) : ''),
+    [step, rawLeaseText, spans]
   );
 
   const facts = useMemo(
-    () => extractLeaseFacts(redactedText, region, language),
-    [redactedText, region, language]
+    () =>
+      step >= 2
+        ? extractLeaseFacts(redactedText, region, language)
+        : extractLeaseFacts('', region, language),
+    [step, redactedText, region, language]
   );
 
-  const payloadJson = useMemo(() => JSON.stringify(facts, null, 2), [facts]);
+  const payloadJson = useMemo(
+    () => (step >= 2 ? JSON.stringify(facts, null, 2) : '{}'),
+    [step, facts]
+  );
 
   const leakAudit = useMemo(
-    () => auditPayloadForLeaks(payloadJson, spans),
-    [payloadJson, spans]
+    () =>
+      step >= 2
+        ? auditPayloadForLeaks(payloadJson, spans)
+        : { passed: true, potentialLeaks: [], payloadBytes: 0 },
+    [step, payloadJson, spans]
   );
+
+  const processUploadedFile = async (file: File) => {
+    setInputError('');
+    setPdfNotice('');
+    const isPdf =
+      file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+
+    if (isPdf) {
+      setIsReadingFile(true);
+      setPdfNotice('Reading PDF locally on your device...');
+      try {
+        const extracted = await extractTextFromPdfFile(file, (page, total) => {
+          setPdfNotice(`Reading PDF locally on your device (page ${page} of ${total})...`);
+        });
+        setRawLeaseText(extracted.text);
+        onSelectSampleId(null);
+        setPdfNotice(
+          `Extracted ${extracted.pageCount} page${extracted.pageCount === 1 ? '' : 's'} locally in your browser (zero upload).${
+            extracted.truncatedPages ? ' Stopped at 40-page safety limit.' : ''
+          }`
+        );
+      } catch (err) {
+        setPdfNotice('');
+        setInputError(
+          err instanceof Error
+            ? err.message
+            : 'Could not read that PDF. Please paste your lease text directly.'
+        );
+      } finally {
+        setIsReadingFile(false);
+      }
+      return;
+    }
+
+    if (file.size > 500_000) {
+      setInputError('Please upload a plain-text lease file under 500 KB (or a PDF under 10 MB).');
+      return;
+    }
+    try {
+      const text = (await file.text()).slice(0, MAX_PASTE_CHARS);
+      setRawLeaseText(text);
+      onSelectSampleId(null);
+      setPdfNotice(`Loaded "${file.name}" locally in your browser (zero upload).`);
+    } catch {
+      setInputError('Could not read that file. Please paste your lease text directly.');
+    }
+  };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 500_000) {
-      setInputError('Please upload a plain-text lease file under 500 KB.');
-      return;
-    }
-    try {
-      const text = await file.text();
-      setRawLeaseText(text);
-      onSelectSampleId(null);
-      setInputError('');
-    } catch {
-      setInputError('Could not read that file. Please paste your lease text directly.');
-    }
+    await processUploadedFile(file);
     e.target.value = '';
+  };
+
+  const handleDropFile = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragOver(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      await processUploadedFile(file);
+    }
   };
 
   const handleWarmUpNano = async () => {
@@ -205,21 +297,29 @@ export function LeaseWorkspace({
     const trimmed = rawLeaseText.trim();
     if (trimmed.length < 40) {
       setInputError(
-        'Please paste at least a short lease paragraph (or pick one of the sample leases above).'
+        'Please paste at least a short lease paragraph, upload a PDF/TXT, or pick a sample lease above.'
       );
       return;
     }
     setInputError('');
     setIsRedacting(true);
+    setChunkProgressText('');
     try {
-      const result = await runStage1OnDeviceRedaction(trimmed);
+      const result = await runStage1OnDeviceRedaction(trimmed, (done, total) => {
+        if (total > 1) {
+          setChunkProgressText(`Redacting On-Device (${done}/${total})...`);
+        }
+      });
       setSpans(result.spans);
       setStage1Source(result.source);
       setNanoEntityCount(result.nanoEntityCount);
       setRegexEntityCount(result.regexEntityCount);
+      setStage1ExternalRequests(result.externalRequestsCount ?? 0);
+      setHasCompletedStage1(true);
       setStep(2);
     } finally {
       setIsRedacting(false);
+      setChunkProgressText('');
     }
   };
 
@@ -238,6 +338,7 @@ export function LeaseWorkspace({
         stage1Source,
         preferOnDeviceOnly,
         simulateOffline,
+        spans,
       });
       setReport(nextReport);
       setOptInSaved(false);
@@ -263,12 +364,14 @@ export function LeaseWorkspace({
     setSavedSummaries([]);
     setRawLeaseText('');
     setSpans([]);
+    setHasCompletedStage1(false);
     setReport(null);
     setOptInSaved(false);
     setInputError('');
+    setPdfNotice('');
     onSelectSampleId(null);
     setStep(1);
-    setDeleteToast('All lease text, redactions, and saved summaries have been wiped from this browser.');
+    setDeleteToast('All lease text, redactions, cached AI results, and saved summaries have been wiped from this browser.');
     setTimeout(() => setDeleteToast(''), 4000);
   };
 
@@ -296,7 +399,7 @@ export function LeaseWorkspace({
               const isCurrent = step === item.num;
               const isReachable =
                 item.num === 1 ||
-                (item.num === 2 && spans.length > 0) ||
+                (item.num === 2 && hasCompletedStage1) ||
                 (item.num === 3 && report !== null);
 
               return (
@@ -398,11 +501,11 @@ export function LeaseWorkspace({
                       Step 1 of 3 · Stays 100% On Your Device
                     </p>
                     <h3 className="font-editorial text-2xl md:text-[28px] font-bold text-[#4A4A4A]">
-                      Paste your lease or upload a text copy
+                      Paste your lease or upload a PDF / text file
                     </h3>
                     <p className="mt-1 text-[15px] text-[#636363]">
-                      Nothing leaves your browser here. Next, we redact personal details locally
-                      and let you approve every field first.
+                      PDF parsing and personal-info redaction run locally inside your browser. Next,
+                      you inspect and approve every field before anything leaves.
                     </p>
                   </div>
 
@@ -474,37 +577,47 @@ export function LeaseWorkspace({
                   </div>
                 </div>
 
-                {/* Lease Input Box */}
-                <div className="space-y-2">
+                {/* Lease Input Box (Supports Drag-and-Drop PDF / TXT) */}
+                <div
+                  className="space-y-2"
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (!isDragOver) setIsDragOver(true);
+                  }}
+                  onDragLeave={() => setIsDragOver(false)}
+                  onDrop={handleDropFile}
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label
                       htmlFor="lease-textarea"
                       className="text-xs font-bold text-[#4A4A4A]"
                     >
-                      Rental lease text (use synthetic demo data for testing)
+                      Rental lease text (paste text or drop a .pdf / .txt file locally)
                     </label>
                     <div className="flex items-center gap-3">
                       <input
                         ref={fileInputRef}
                         type="file"
-                        accept=".txt,.md,text/plain"
+                        accept=".pdf,.txt,.md,application/pdf,text/plain"
                         onChange={handleFileUpload}
                         className="sr-only"
-                        aria-label="Upload lease text file"
+                        aria-label="Upload lease PDF or text file"
                       />
                       <button
                         type="button"
+                        disabled={isReadingFile}
                         onClick={() => fileInputRef.current?.click()}
-                        className="inline-flex items-center gap-1.5 cursor-pointer text-xs font-bold text-[#FF0083] hover:underline"
+                        className="inline-flex items-center gap-1.5 cursor-pointer text-xs font-bold text-[#FF0083] hover:underline disabled:opacity-50"
                       >
                         <Upload className="h-3.5 w-3.5" />
-                        Upload .txt file
+                        {isReadingFile ? 'Reading PDF locally...' : 'Upload .pdf or .txt'}
                       </button>
                       {rawLeaseText && (
                         <button
                           type="button"
                           onClick={() => {
                             setRawLeaseText('');
+                            setPdfNotice('');
                             onSelectSampleId(null);
                           }}
                           className="cursor-pointer text-xs font-semibold text-[#8C8C8C] hover:text-[#4A4A4A]"
@@ -518,14 +631,25 @@ export function LeaseWorkspace({
                   <textarea
                     id="lease-textarea"
                     rows={10}
+                    maxLength={MAX_PASTE_CHARS}
                     value={rawLeaseText}
                     onChange={(e) => {
-                      setRawLeaseText(e.target.value);
+                      setRawLeaseText(e.target.value.slice(0, MAX_PASTE_CHARS));
                       if (inputError) setInputError('');
                     }}
-                    placeholder="Paste your rental lease text here, or select one of the synthetic sample leases above..."
-                    className="w-full rounded-xl border border-black/[0.14] bg-[#FCFCFC] p-4 text-sm leading-relaxed text-[#4A4A4A] placeholder:text-[#9B9B9B] focus:border-[#FF0083] focus:bg-white focus:outline-none"
+                    placeholder="Paste your rental lease text here, drop a .pdf / .txt file onto this box, or pick one of the synthetic sample leases above..."
+                    className={`w-full rounded-xl border p-4 text-sm leading-relaxed text-[#4A4A4A] placeholder:text-[#9B9B9B] focus:border-[#FF0083] focus:bg-white focus:outline-none transition-colors ${
+                      isDragOver
+                        ? 'border-dashed border-2 border-[#FF0083] bg-[#FFF7FB]'
+                        : 'border-black/[0.14] bg-[#FCFCFC]'
+                    }`}
                   />
+
+                  {pdfNotice && (
+                    <p role="status" className="text-xs font-semibold text-[#0B9E83]">
+                      {pdfNotice}
+                    </p>
+                  )}
 
                   {inputError && (
                     <p role="alert" className="text-xs font-semibold text-rose-600">
@@ -546,11 +670,13 @@ export function LeaseWorkspace({
 
                   <button
                     type="button"
-                    disabled={isRedacting}
+                    disabled={isRedacting || isReadingFile}
                     onClick={handleRunRedaction}
                     className="btn-magenta cursor-pointer rounded-md px-7 py-3.5 text-xs font-extrabold uppercase tracking-[0.08em] disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
-                    {isRedacting ? 'Redacting On-Device...' : 'Run On-Device Redaction'}
+                    {isRedacting
+                      ? chunkProgressText || 'Redacting On-Device...'
+                      : 'Run On-Device Redaction'}
                   </button>
                 </div>
 
@@ -604,6 +730,7 @@ export function LeaseWorkspace({
                   stage1Source={stage1Source}
                   nanoEntityCount={nanoEntityCount}
                   regexEntityCount={regexEntityCount}
+                  stage1ExternalRequests={stage1ExternalRequests}
                   isOffline={capabilities.isOffline}
                   firebaseConfigured={capabilities.firebaseConfigured}
                   isAnalyzing={isAnalyzing}
@@ -626,10 +753,13 @@ export function LeaseWorkspace({
                 <AnalysisReportPanel
                   report={report}
                   isOffline={capabilities.isOffline}
+                  isSignedIn={Boolean(userId)}
                   optInSaved={optInSaved}
                   onToggleOptInSave={handleToggleOptInSave}
                   onBackToFirewall={() => setStep(2)}
                   onDeleteEverything={handleDeleteEverything}
+                  onDraftEmailFromFlags={onDraftEmailFromFlags}
+                  onSaveToInsights={onSaveToInsights}
                 />
               </motion.div>
             )}

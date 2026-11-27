@@ -3,11 +3,13 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
+  BarChart3,
   Check,
   Columns2,
   Copy,
   Download,
   Info,
+  Mail,
   Printer,
   Square,
   Trash2,
@@ -15,26 +17,143 @@ import {
 } from 'lucide-react';
 import { buildChecklistText } from '../lib/leaseAnalyzer';
 import { speakClauseAloud, stopActiveAudio } from '../lib/hybridAiService';
-import type { AnalysisReport, FlagSeverity } from '../types/lease';
+import type {
+  AnalysisReport,
+  FlagSeverity,
+  LanguageCode,
+  LeaseCheckFlag,
+} from '../types/lease';
+
+const REPORT_UI: Record<
+  LanguageCode,
+  {
+    stepTag: string;
+    heading: string;
+    draftEmail: string;
+    monthlyRent: string;
+    securityDeposit: string;
+    leaseTerm: string;
+    noticePeriod: string;
+    lateFee: string;
+    notStated: string;
+    allTab: string;
+    highTab: string;
+    clarifyTab: string;
+    audioSpeed: string;
+    slowLabel: string;
+    normalLabel: string;
+    readAloud: string;
+    stopAudio: string;
+    askLandlord: string;
+    copyQuestion: string;
+    copied: string;
+    ttsQuestionPrefix: string;
+    highAttention: string;
+    worthClarifying: string;
+  }
+> = {
+  en: {
+    stepTag: 'Step 3 of 3 · Things to Check',
+    heading: 'Your plain-language lease review',
+    draftEmail: 'Draft landlord email',
+    monthlyRent: 'Monthly Rent',
+    securityDeposit: 'Security Deposit',
+    leaseTerm: 'Lease Term',
+    noticePeriod: 'Notice Period',
+    lateFee: 'Late Fee',
+    notStated: 'Not stated',
+    allTab: 'All',
+    highTab: 'High attention',
+    clarifyTab: 'Worth clarifying',
+    audioSpeed: 'Audio speed:',
+    slowLabel: 'Slow & Clear (0.78x)',
+    normalLabel: 'Normal (1.0x)',
+    readAloud: 'Read this aloud',
+    stopAudio: 'Stop audio',
+    askLandlord: 'What to ask your landlord',
+    copyQuestion: 'Copy question',
+    copied: 'Copied',
+    ttsQuestionPrefix: 'Suggested question to ask your landlord: ',
+    highAttention: 'High attention',
+    worthClarifying: 'Worth clarifying',
+  },
+  es: {
+    stepTag: 'Paso 3 de 3 · Puntos para revisar',
+    heading: 'Tu revisión del contrato en lenguaje claro',
+    draftEmail: 'Redactar correo',
+    monthlyRent: 'Alquiler mensual',
+    securityDeposit: 'Depósito',
+    leaseTerm: 'Duración',
+    noticePeriod: 'Aviso previo',
+    lateFee: 'Recargo por mora',
+    notStated: 'No indicado',
+    allTab: 'Todos',
+    highTab: 'Alta atención',
+    clarifyTab: 'Para aclarar',
+    audioSpeed: 'Velocidad de audio:',
+    slowLabel: 'Lento y claro (0.78x)',
+    normalLabel: 'Normal (1.0x)',
+    readAloud: 'Leer en voz alta',
+    stopAudio: 'Detener audio',
+    askLandlord: 'Qué preguntarle al propietario',
+    copyQuestion: 'Copiar pregunta',
+    copied: 'Copiado',
+    ttsQuestionPrefix: 'Pregunta sugerida para tu propietario: ',
+    highAttention: 'Alta atención',
+    worthClarifying: 'Para aclarar',
+  },
+  fr: {
+    stepTag: 'Étape 3 sur 3 · Points à vérifier',
+    heading: 'Votre analyse de bail en langage clair',
+    draftEmail: 'Rédiger un e-mail',
+    monthlyRent: 'Loyer mensuel',
+    securityDeposit: 'Dépôt de garantie',
+    leaseTerm: 'Durée du bail',
+    noticePeriod: 'Préavis',
+    lateFee: 'Frais de retard',
+    notStated: 'Non précisé',
+    allTab: 'Tous',
+    highTab: 'Priorité élevée',
+    clarifyTab: 'À clarifier',
+    audioSpeed: 'Vitesse audio :',
+    slowLabel: 'Lent et clair (0.78x)',
+    normalLabel: 'Normal (1.0x)',
+    readAloud: 'Lire à voix haute',
+    stopAudio: 'Arrêter l’audio',
+    askLandlord: 'Question à poser au propriétaire',
+    copyQuestion: 'Copier la question',
+    copied: 'Copié',
+    ttsQuestionPrefix: 'Question suggérée pour votre propriétaire : ',
+    highAttention: 'Priorité élevée',
+    worthClarifying: 'À clarifier',
+  },
+};
 
 interface AnalysisReportPanelProps {
   report: AnalysisReport;
   isOffline: boolean;
+  isSignedIn?: boolean;
   optInSaved: boolean;
   onToggleOptInSave: (enabled: boolean) => void;
   onBackToFirewall: () => void;
   onDeleteEverything: () => void;
+  onDraftEmailFromFlags?: (flags: LeaseCheckFlag[], language: LanguageCode) => void;
+  onSaveToInsights?: (report: AnalysisReport) => Promise<void> | void;
 }
 
 export function AnalysisReportPanel({
   report,
   isOffline,
+  isSignedIn = false,
   optInSaved,
   onToggleOptInSave,
   onBackToFirewall,
   onDeleteEverything,
+  onDraftEmailFromFlags,
+  onSaveToInsights,
 }: AnalysisReportPanelProps) {
   const [severityFilter, setSeverityFilter] = useState<'all' | FlagSeverity>('all');
+  const [savingVault, setSavingVault] = useState(false);
   const [slowPace, setSlowPace] = useState(true);
   const [playingFlagId, setPlayingFlagId] = useState<string | null>(null);
   const [audioEngineLabel, setAudioEngineLabel] = useState<string>('');
@@ -49,12 +168,37 @@ export function AnalysisReportPanel({
   const highCount = report.flags.filter((f) => f.severity === 'high').length;
   const clarifyCount = report.flags.filter((f) => f.severity === 'clarify').length;
 
+  const ui = REPORT_UI[report.facts.language] ?? REPORT_UI.en;
+  const cur = report.facts.currencySymbol || '$';
+
   const handleCopyQuestion = async (flagId: string, question: string) => {
+    let didCopy = false;
     try {
-      await navigator.clipboard.writeText(question);
-      setCopiedId(flagId);
-      setTimeout(() => setCopiedId((prev) => (prev === flagId ? null : prev)), 2200);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(question);
+        didCopy = true;
+      }
     } catch {
+      // Fall back to execCommand copy for iframe/restricted contexts
+    }
+
+    if (!didCopy && typeof document !== 'undefined') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = question;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        didCopy = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        didCopy = false;
+      }
+    }
+
+    if (didCopy) {
       setCopiedId(flagId);
       setTimeout(() => setCopiedId((prev) => (prev === flagId ? null : prev)), 2200);
     }
@@ -110,15 +254,51 @@ export function AnalysisReportPanel({
       <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between border-b border-black/[0.06] pb-6">
         <div>
           <p className="text-xs font-semibold text-[#FF0083] mb-1.5">
-            Step 3 of 3 · Things to Check
+            {ui.stepTag}
           </p>
           <h3 className="font-editorial text-2xl md:text-[28px] font-bold text-[#4A4A4A]">
-            Your plain-language lease review
+            {ui.heading}
           </h3>
           <p className="mt-1.5 text-[15px] text-[#636363] max-w-2xl">{report.summary}</p>
         </div>
 
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 no-print shrink-0">
+        <div className="flex flex-wrap items-center gap-2 no-print shrink-0">
+          {onDraftEmailFromFlags && report.flags.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                stopActiveAudio();
+                onDraftEmailFromFlags(report.flags, report.facts.language);
+              }}
+              className="btn-magenta inline-flex items-center gap-1.5 cursor-pointer rounded-md px-3.5 py-2 text-xs font-extrabold uppercase tracking-[0.05em] whitespace-nowrap shrink-0"
+            >
+              <Mail className="h-3.5 w-3.5" />
+              {ui.draftEmail}
+            </button>
+          )}
+          {onSaveToInsights && (
+            <button
+              type="button"
+              disabled={savingVault}
+              onClick={async () => {
+                stopActiveAudio();
+                setSavingVault(true);
+                try {
+                  await onSaveToInsights(report);
+                } finally {
+                  setSavingVault(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 cursor-pointer rounded-md border border-[#14D8B4] bg-[#F4FEFA] px-3 py-2 text-xs font-bold text-[#0B9E83] hover:bg-[#E7FBF4] transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              {savingVault
+                ? 'Saving...'
+                : isSignedIn
+                ? 'Save to Insights'
+                : 'Unlock Insights'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -170,36 +350,36 @@ export function AnalysisReportPanel({
         )}
       </div>
 
-      {/* Key Anonymized Lease Facts Strip (Tabular Numerals) */}
+      {/* Key Anonymized Lease Facts Strip (Tabular Numerals, Multi-Currency) */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         {[
           {
-            label: 'Monthly Rent',
+            label: ui.monthlyRent,
             value: report.facts.monthlyRentUsd
-              ? `$${report.facts.monthlyRentUsd.toLocaleString()}`
-              : 'Not stated',
+              ? `${cur}${report.facts.monthlyRentUsd.toLocaleString()}`
+              : ui.notStated,
           },
           {
-            label: 'Security Deposit',
+            label: ui.securityDeposit,
             value: report.facts.securityDepositUsd
-              ? `$${report.facts.securityDepositUsd.toLocaleString()}`
-              : 'Not stated',
+              ? `${cur}${report.facts.securityDepositUsd.toLocaleString()}`
+              : ui.notStated,
           },
           {
-            label: 'Lease Term',
+            label: ui.leaseTerm,
             value: report.facts.leaseTermMonths
               ? `${report.facts.leaseTermMonths} months`
-              : 'Not stated',
+              : ui.notStated,
           },
           {
-            label: 'Notice Period',
+            label: ui.noticePeriod,
             value: report.facts.noticePeriodDays
               ? `${report.facts.noticePeriodDays} days`
-              : 'Not stated',
+              : ui.notStated,
           },
           {
-            label: 'Late Fee',
-            value: report.facts.lateFeeDescription ?? 'Not stated',
+            label: ui.lateFee,
+            value: report.facts.lateFeeDescription ?? ui.notStated,
           },
         ].map((metric) => (
           <div
@@ -222,9 +402,9 @@ export function AnalysisReportPanel({
           className="inline-flex items-center gap-1 rounded-lg bg-[#F4F4F4] p-1"
         >
           {[
-            { id: 'all' as const, label: `All (${report.flags.length})` },
-            { id: 'high' as const, label: `High attention (${highCount})` },
-            { id: 'clarify' as const, label: `Worth clarifying (${clarifyCount})` },
+            { id: 'all' as const, label: `${ui.allTab} (${report.flags.length})` },
+            { id: 'high' as const, label: `${ui.highTab} (${highCount})` },
+            { id: 'clarify' as const, label: `${ui.clarifyTab} (${clarifyCount})` },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -245,7 +425,7 @@ export function AnalysisReportPanel({
 
         {/* Audio pace toggle (great for elderly / low-literacy accessibility) */}
         <div className="flex items-center gap-2.5 text-xs">
-          <span className="font-semibold text-[#636363]">Audio speed:</span>
+          <span className="font-semibold text-[#636363]">{ui.audioSpeed}</span>
           <div className="inline-flex items-center gap-1 rounded-lg bg-[#F4F4F4] p-1">
             <button
               type="button"
@@ -254,7 +434,7 @@ export function AnalysisReportPanel({
                 slowPace ? 'bg-white text-[#4A4A4A] shadow-sm' : 'text-[#6E6E6E]'
               }`}
             >
-              Slow &amp; Clear (0.78x)
+              {ui.slowLabel}
             </button>
             <button
               type="button"
@@ -263,7 +443,7 @@ export function AnalysisReportPanel({
                 !slowPace ? 'bg-white text-[#4A4A4A] shadow-sm' : 'text-[#6E6E6E]'
               }`}
             >
-              Normal (1.0x)
+              {ui.normalLabel}
             </button>
           </div>
         </div>
@@ -298,7 +478,7 @@ export function AnalysisReportPanel({
           {filteredFlags.map((flag) => {
             const isPlaying = playingFlagId === flag.id;
             const isCompareOpen = Boolean(expandedCompareIds[flag.id]);
-            const spokenBundle = `${flag.title}. ${flag.plainLanguage} Suggested question to ask your landlord: ${flag.questionForLandlord}`;
+            const spokenBundle = `${flag.title}. ${flag.plainLanguage} ${ui.ttsQuestionPrefix}${flag.questionForLandlord}`;
 
             return (
               <article
@@ -313,12 +493,12 @@ export function AnalysisReportPanel({
                       {flag.severity === 'high' ? (
                         <span className="inline-flex items-center gap-1 text-[#D1006B]">
                           <AlertTriangle className="h-3.5 w-3.5" />
-                          High attention
+                          {ui.highAttention}
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-amber-700">
                           <AlertCircle className="h-3.5 w-3.5" />
-                          Worth clarifying
+                          {ui.worthClarifying}
                         </span>
                       )}
                       <span className="text-[#BDBDBD]" aria-hidden="true">
@@ -337,7 +517,7 @@ export function AnalysisReportPanel({
                   <button
                     type="button"
                     onClick={() => handleReadClause(flag.id, spokenBundle)}
-                    aria-label={`${isPlaying ? 'Stop reading' : 'Read aloud'}: ${flag.title}`}
+                    aria-label={`${isPlaying ? ui.stopAudio : ui.readAloud}: ${flag.title}`}
                     className={`inline-flex items-center gap-1.5 cursor-pointer rounded-lg px-3.5 py-2 text-xs font-bold transition-colors whitespace-nowrap shrink-0 no-print ${
                       isPlaying
                         ? 'bg-[#FF0083] text-white'
@@ -347,12 +527,12 @@ export function AnalysisReportPanel({
                     {isPlaying ? (
                       <>
                         <Square className="h-3.5 w-3.5 fill-current" />
-                        Stop audio
+                        {ui.stopAudio}
                       </>
                     ) : (
                       <>
                         <Volume2 className="h-3.5 w-3.5" />
-                        Read this aloud
+                        {ui.readAloud}
                       </>
                     )}
                   </button>
@@ -411,7 +591,7 @@ export function AnalysisReportPanel({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#14D8B4]/35 bg-[#F2FDFB] px-4 py-3.5">
                   <div className="space-y-0.5">
                     <p className="text-[11px] font-bold uppercase tracking-wider text-[#0B8F76]">
-                      What to ask your landlord
+                      {ui.askLandlord}
                     </p>
                     <p className="text-sm font-medium text-[#2F4F48]">
                       &ldquo;{flag.questionForLandlord}&rdquo;
@@ -426,12 +606,12 @@ export function AnalysisReportPanel({
                     {copiedId === flag.id ? (
                       <>
                         <Check className="h-3.5 w-3.5 text-[#0B9E83]" />
-                        Copied
+                        {ui.copied}
                       </>
                     ) : (
                       <>
                         <Copy className="h-3.5 w-3.5" />
-                        Copy question
+                        {ui.copyQuestion}
                       </>
                     )}
                   </button>

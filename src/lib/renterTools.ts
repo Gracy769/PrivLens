@@ -1,4 +1,4 @@
-import type { LanguageCode } from '../types/lease';
+import type { LanguageCode, LeaseCheckFlag } from '../types/lease';
 
 export type LetterScenarioId =
   | 'late_fee'
@@ -157,6 +157,69 @@ export function generateLandlordLetter(params: {
   return {
     subject: subjects[scenario],
     body: `${opener}\n\n${core}\n\n${closer}`,
+  };
+}
+
+/**
+ * Composes one polite, combined landlord email covering multiple detected flags
+ * from a PrivLens lease review (runs 100% locally in EN / ES / FR).
+ */
+export function generateCombinedFlagsLetter(params: {
+  flags: LeaseCheckFlag[];
+  language: LanguageCode;
+  tone: LetterTone;
+  moveInDate?: string;
+}): GeneratedLetter {
+  const { flags, language, tone, moveInDate } = params;
+  const dateNote = moveInDate?.trim() ? ` (${moveInDate.trim()})` : '';
+  const items = flags.slice(0, 6);
+
+  const bulletList = items
+    .map((f, idx) => `${idx + 1}. ${f.title} (${f.sectionRef}): ${f.questionForLandlord}`)
+    .join('\n\n');
+
+  if (language === 'es') {
+    const opener =
+      tone === 'warm'
+        ? `Hola,\n\nMuchas gracias por enviar el contrato de alquiler${dateNote}. Me entusiasma mucho mudarme y revisé el documento con atención. Antes de firmar, ¿podríamos aclarar estos ${items.length} punto${items.length === 1 ? '' : 's'} por escrito?`
+        : `Estimado propietario/administrador,\n\nGracias por compartir el borrador del contrato${dateNote}. Antes de firmar, solicito confirmar por escrito los siguientes ${items.length} punto${items.length === 1 ? '' : 's'}:`;
+    const closer =
+      tone === 'warm'
+        ? `Quedo muy atento(a) y listo(a) para firmar en cuanto confirmemos estos detalles. ¡Muchas gracias!\n\nSaludos cordiales,\n[Tu Nombre]`
+        : `Agradezco su confirmación por escrito para poder avanzar con la firma.\n\nAtentamente,\n[Tu Nombre]`;
+    return {
+      subject: `Consultas rápidas sobre el contrato antes de firmar (${items.length} punto${items.length === 1 ? '' : 's'})`,
+      body: `${opener}\n\n${bulletList}\n\n${closer}`,
+    };
+  }
+
+  if (language === 'fr') {
+    const opener =
+      tone === 'warm'
+        ? `Bonjour,\n\nMerci beaucoup pour l’envoi du bail${dateNote}. J’ai hâte d’emménager et j’ai lu le contrat attentivement. Avant de signer, pourrions-nous clarifier ces ${items.length} point${items.length === 1 ? '' : 's'} par écrit ?`
+        : `Bonjour,\n\nMerci pour le projet de bail${dateNote}. Avant signature, je souhaite clarifier par écrit les ${items.length} point${items.length === 1 ? '' : 's'} suivant${items.length === 1 ? '' : 's'} :`;
+    const closer =
+      tone === 'warm'
+        ? `Je suis prêt(e) à signer dès que nous aurons confirmé ces détails. Merci encore !\n\nBien cordialement,\n[Votre Nom]`
+        : `Je vous remercie par avance pour votre confirmation écrite afin de finaliser la signature.\n\nCordialement,\n[Votre Nom]`;
+    return {
+      subject: `Quelques précisions sur le bail avant signature (${items.length} point${items.length === 1 ? '' : 's'})`,
+      body: `${opener}\n\n${bulletList}\n\n${closer}`,
+    };
+  }
+
+  const opener =
+    tone === 'warm'
+      ? `Hi there,\n\nThank you so much for sending over the lease agreement${dateNote}. I’m really excited about the place and read through everything carefully. Before I sign, could we quickly clarify these ${items.length} item${items.length === 1 ? '' : 's'} in writing?`
+      : `Hello,\n\nThank you for sharing the draft lease agreement${dateNote}. Before signing, I would like to confirm the following ${items.length} item${items.length === 1 ? '' : 's'} in writing so expectations are clear for both of us:`;
+  const closer =
+    tone === 'warm'
+      ? `Once we confirm these quick details, I’m ready to sign right away. Thanks again!\n\nBest,\n[Your Name]`
+      : `Please let me know if we can confirm these updates in writing so I can proceed with signing.\n\nSincerely,\n[Your Name]`;
+
+  return {
+    subject: `Quick questions on the lease before signing (${items.length} item${items.length === 1 ? '' : 's'})`,
+    body: `${opener}\n\n${bulletList}\n\n${closer}`,
   };
 }
 

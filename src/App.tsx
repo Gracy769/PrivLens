@@ -5,20 +5,41 @@ import {
   subscribeToAuthState,
   type AuthUser,
 } from './lib/authService';
-import { AuthPage } from './pages/AuthPage';
-import { LeaseCheckPage } from './pages/LeaseCheckPage';
-import { PrivacyFirewallPage } from './pages/PrivacyFirewallPage';
-import { LandlordLettersPage } from './pages/LandlordLettersPage';
-import { MoveInChecklistPage } from './pages/MoveInChecklistPage';
+import type { AnalysisReport, LanguageCode, LeaseCheckFlag } from './types/lease';
+import {
+  buildSavedLeaseFromReport,
+  clearBackendSession,
+  saveLeaseToVault,
+} from './lib/insightsApi';
+import { SAMPLE_LEASES } from './data/sampleLeases';
 
-// Lazy-load the animated landing route so initial bundle stays lean
+// Lazy-load route bundles so initial load stays lean and fast
 const LandingPage = lazy(() => import('./landing/LandingPage'));
+const AuthPage = lazy(() =>
+  import('./pages/AuthPage').then((m) => ({ default: m.AuthPage }))
+);
+const LeaseCheckPage = lazy(() =>
+  import('./pages/LeaseCheckPage').then((m) => ({ default: m.LeaseCheckPage }))
+);
+const InsightsVaultPage = lazy(() =>
+  import('./pages/InsightsVaultPage').then((m) => ({ default: m.InsightsVaultPage }))
+);
+const PrivacyFirewallPage = lazy(() =>
+  import('./pages/PrivacyFirewallPage').then((m) => ({ default: m.PrivacyFirewallPage }))
+);
+const LandlordLettersPage = lazy(() =>
+  import('./pages/LandlordLettersPage').then((m) => ({ default: m.LandlordLettersPage }))
+);
+const MoveInChecklistPage = lazy(() =>
+  import('./pages/MoveInChecklistPage').then((m) => ({ default: m.MoveInChecklistPage }))
+);
 
 const VALID_ROUTES = [
   '/',
   '/login',
   '/signup',
   '/lease-check',
+  '/insights',
   '/privacy-firewall',
   '/landlord-letters',
   '/move-in-checklist',
@@ -40,6 +61,10 @@ export default function App() {
   );
   const [user, setUser] = useState<AuthUser | null>(null);
   const [selectedSampleId, setSelectedSampleId] = useState<string | null>('hidden_fees');
+  const [draftedFlags, setDraftedFlags] = useState<LeaseCheckFlag[]>([]);
+  const [draftedLanguage, setDraftedLanguage] = useState<LanguageCode>('en');
+  const [postAuthPath, setPostAuthPath] = useState<AppRoute>('/lease-check');
+  const [pendingReportToSave, setPendingReportToSave] = useState<AnalysisReport | null>(null);
 
   useEffect(() => {
     return subscribeToAuthState(setUser);
@@ -67,18 +92,72 @@ export default function App() {
     navigate('/lease-check');
   }, [navigate]);
 
+  const resolveCurrentLeaseLabel = useCallback(() => {
+    const match = SAMPLE_LEASES.find((s) => s.id === selectedSampleId);
+    return match ? match.title : `Checked Lease (${new Date().toLocaleDateString()})`;
+  }, [selectedSampleId]);
+
   const handleAuthSuccess = useCallback(
-    (signedInUser: AuthUser) => {
+    async (signedInUser: AuthUser) => {
       setUser(signedInUser);
-      navigate('/lease-check');
+      if (pendingReportToSave) {
+        try {
+          const snapshot = buildSavedLeaseFromReport(
+            pendingReportToSave,
+            resolveCurrentLeaseLabel()
+          );
+          await saveLeaseToVault(signedInUser, snapshot);
+        } catch {
+          // Non-fatal: user still lands in Insights Vault
+        }
+        setPendingReportToSave(null);
+      }
+      const target = postAuthPath;
+      setPostAuthPath('/lease-check');
+      navigate(target);
+    },
+    [navigate, pendingReportToSave, postAuthPath, resolveCurrentLeaseLabel]
+  );
+
+  const handleSignOut = useCallback(async () => {
+    clearBackendSession();
+    await signOutUser();
+    setUser(null);
+    setDraftedFlags([]);
+    setPendingReportToSave(null);
+  }, []);
+
+  const handleSaveReportToInsights = useCallback(
+    async (report: AnalysisReport) => {
+      if (!user) {
+        setPendingReportToSave(report);
+        setPostAuthPath('/insights');
+        navigate('/signup');
+        return;
+      }
+      const snapshot = buildSavedLeaseFromReport(report, resolveCurrentLeaseLabel());
+      await saveLeaseToVault(user, snapshot);
+      navigate('/insights');
+    },
+    [navigate, resolveCurrentLeaseLabel, user]
+  );
+
+  const handleRequireInsightsAuth = useCallback(
+    (targetMode: 'login' | 'signup') => {
+      setPostAuthPath('/insights');
+      navigate(targetMode === 'signup' ? '/signup' : '/login');
     },
     [navigate]
   );
 
-  const handleSignOut = useCallback(async () => {
-    await signOutUser();
-    setUser(null);
-  }, []);
+  const handleDraftEmailFromFlags = useCallback(
+    (flags: LeaseCheckFlag[], language: LanguageCode) => {
+      setDraftedFlags(flags);
+      setDraftedLanguage(language);
+      navigate('/landlord-letters');
+    },
+    [navigate]
+  );
 
   const isAuthPage = route === '/login' || route === '/signup';
 
@@ -93,41 +172,55 @@ export default function App() {
       />
 
       <main className="flex-1">
-        {route === '/' && (
-          <Suspense
-            fallback={
-              <div className="min-h-[calc(100vh-80px)] bg-[var(--pl-bg)]" aria-busy="true" />
-            }
-          >
-            <LandingPage onNavigate={navigate} />
-          </Suspense>
-        )}
+        <Suspense
+          fallback={
+            <div className="min-h-[calc(100vh-80px)] bg-[var(--pl-bg)]" aria-busy="true" />
+          }
+        >
+          {route === '/' && <LandingPage onNavigate={navigate} />}
 
-        {(route === '/login' || route === '/signup') && (
-          <AuthPage
-            mode={route === '/signup' ? 'signup' : 'login'}
-            onSwitchMode={(m) => navigate(m === 'signup' ? '/signup' : '/login')}
-            onAuthSuccess={handleAuthSuccess}
-          />
-        )}
+          {(route === '/login' || route === '/signup') && (
+            <AuthPage
+              mode={route === '/signup' ? 'signup' : 'login'}
+              onSwitchMode={(m) => navigate(m === 'signup' ? '/signup' : '/login')}
+              onAuthSuccess={handleAuthSuccess}
+            />
+          )}
 
-        {route === '/lease-check' && (
-          <LeaseCheckPage
-            user={user}
-            selectedSampleId={selectedSampleId}
-            onSelectSampleId={setSelectedSampleId}
-            onSignOut={handleSignOut}
-            onNavigate={navigate}
-          />
-        )}
+          {route === '/lease-check' && (
+            <LeaseCheckPage
+              user={user}
+              selectedSampleId={selectedSampleId}
+              onSelectSampleId={setSelectedSampleId}
+              onSignOut={handleSignOut}
+              onNavigate={navigate}
+              onDraftEmailFromFlags={handleDraftEmailFromFlags}
+              onSaveToInsights={handleSaveReportToInsights}
+            />
+          )}
 
-        {route === '/privacy-firewall' && (
-          <PrivacyFirewallPage onStartCheck={handleStartLeaseCheck} />
-        )}
+          {route === '/insights' && (
+            <InsightsVaultPage
+              user={user}
+              onNavigate={navigate}
+              onRequireAuth={handleRequireInsightsAuth}
+            />
+          )}
 
-        {route === '/landlord-letters' && <LandlordLettersPage />}
+          {route === '/privacy-firewall' && (
+            <PrivacyFirewallPage onStartCheck={handleStartLeaseCheck} />
+          )}
 
-        {route === '/move-in-checklist' && <MoveInChecklistPage />}
+          {route === '/landlord-letters' && (
+            <LandlordLettersPage
+              prefilledFlags={draftedFlags}
+              prefilledLanguage={draftedLanguage}
+              onClearPrefill={() => setDraftedFlags([])}
+            />
+          )}
+
+          {route === '/move-in-checklist' && <MoveInChecklistPage />}
+        </Suspense>
       </main>
 
       {/* Existing footer preserved cleanly */}
@@ -148,7 +241,7 @@ export default function App() {
                 Source.
               </p>
               <p className="text-[11px] text-[#8C8C8C]">
-                v2.0 (Nov 2026) — Interactive scroll-driven walkthrough and Cinema Mode on /
+                v2.1 (Nov 2026) — On-device Gemini Nano + Firebase AI Logic Hybrid Privacy
               </p>
             </div>
 
@@ -164,6 +257,15 @@ export default function App() {
                     className="cursor-pointer hover:text-[var(--pl-pink)]"
                   >
                     Lease Check Workspace
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/insights')}
+                    className="cursor-pointer hover:text-[var(--pl-pink)]"
+                  >
+                    Renter Insights Vault
                   </button>
                 </li>
                 <li>

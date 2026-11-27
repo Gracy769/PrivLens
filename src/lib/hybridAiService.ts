@@ -23,28 +23,75 @@ import {
   DISCLAIMERS,
   NO_FLAGS_TEXT,
 } from './leaseAnalyzer';
-import { buildTwoLayerRedactions } from './redaction';
+import {
+  auditPayloadForLeaks,
+  buildTwoLayerRedactions,
+} from './redaction';
+import {
+  buildStage1PiiPrompt,
+  buildStage2VerdictPrompt,
+  chunkLeaseTextForNano,
+  hashString,
+  LANGUAGE_NAMES,
+  LruCache,
+  NANO_PII_JSON_SCHEMA,
+  NANO_PII_SYSTEM_PROMPT,
+  parseNanoEntityJson,
+  STAGE2_SYSTEM_INSTRUCTION,
+  TOKEN_BUDGETS,
+  trimFactsToTokenBudget,
+  validateAndMergeVerdict,
+} from './nanoEngine';
 import type {
   AnalysisReport,
   AnonymizedLeaseFacts,
   HybridCapabilities,
   InferenceOrigin,
   LanguageCode,
-  LeaseCheckFlag,
   PiiCategory,
   RedactionSpan,
 } from '../types/lease';
 
+const env =
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? import.meta.env
+    : ({} as Record<string, string | undefined>);
+
+export const AI_MODEL_CONFIG = {
+  cloudTextModel: env.VITE_GEMINI_CLOUD_MODEL || 'gemini-4-hydrogen',
+  cloudTtsModel: env.VITE_GEMINI_TTS_MODEL || 'gemini-3.8-flash-lite-tts',
+} as const;
+
 // Chrome Built-in AI global typing (Chrome Desktop v139+ Prompt API)
+interface ChromeLanguageModelSession {
+  prompt: (
+    input: string,
+    options?: {
+      signal?: AbortSignal;
+      responseConstraint?: object;
+    }
+  ) => Promise<string>;
+  clone?: () => Promise<ChromeLanguageModelSession>;
+  destroy?: () => void;
+  inputQuota?: number;
+  inputUsage?: number;
+}
+
 interface ChromeLanguageModelStatic {
-  availability?: () => Promise<'available' | 'downloadable' | 'downloading' | 'unavailable'>;
+  availability?: (options?: {
+    expectedInputs?: Array<{ type: 'text'; languages?: string[] }>;
+    expectedOutputs?: Array<{ type: 'text'; languages?: string[] }>;
+  }) => Promise<'available' | 'downloadable' | 'downloading' | 'unavailable'>;
   create?: (options?: {
     systemPrompt?: string;
+    initialPrompts?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+    expectedInputs?: Array<{ type: 'text'; languages?: string[] }>;
+    expectedOutputs?: Array<{ type: 'text'; languages?: string[] }>;
+    temperature?: number;
+    topK?: number;
+    signal?: AbortSignal;
     monitor?: (m: EventTarget) => void;
-  }) => Promise<{
-    prompt: (input: string) => Promise<string>;
-    destroy?: () => void;
-  }>;
+  }) => Promise<ChromeLanguageModelSession>;
 }
 
 declare global {
@@ -61,6 +108,65 @@ let cachedApp: FirebaseApp | null = null;
 let cachedAi: AI | null = null;
 let appCheckInitialized = false;
 
+// Warm, reusable Gemini Nano base sessions (cloned per prompt to skip system-prompt prefill)
+let cachedNanoStage1Session: ChromeLanguageModelSession | null = null;
+let cachedNanoStage2Session: ChromeLanguageModelSession | null = null;
+
+// Cached Firebase AI Logic model handles
+let cachedFirebaseOnDeviceStage1: GenerativeModel | null = null;
+let cachedFirebaseOnDeviceStage2: GenerativeModel | null = null;
+
+// Bounded LRU caches for availability, Stage 1 redactions, Stage 2 verdicts, and TTS PCM audio
+const availabilityCache = new LruCache<HybridCapabilities['nanoStatus']>(
+  4,
+  TOKEN_BUDGETS.AVAILABILITY_CACHE_TTL_MS
+);
+const stage1Cache = new LruCache<{
+  spans: RedactionSpan[];
+  source: InferenceOrigin;
+  nanoEntityCount: number;
+  regexEntityCount: number;
+}>(24);
+const stage2Cache = new LruCache<AnalysisReport>(24);
+const ttsAudioCache = new LruCache<string>(32);
+
+export function getAiCacheStats() {
+  return {
+    stage1: { size: stage1Cache.size, hits: stage1Cache.hits, misses: stage1Cache.misses },
+    stage2: { size: stage2Cache.size, hits: stage2Cache.hits, misses: stage2Cache.misses },
+    tts: { size: ttsAudioCache.size, hits: ttsAudioCache.hits, misses: ttsAudioCache.misses },
+    nanoSessionsWarm: {
+      stage1: Boolean(cachedNanoStage1Session),
+      stage2: Boolean(cachedNanoStage2Session),
+    },
+  };
+}
+
+/**
+ * Tears down all cached Gemini Nano sessions and in-memory LRU caches.
+ * Invoked automatically when the user triggers "Delete all data".
+ */
+export function clearAiCaches(): void {
+  try {
+    cachedNanoStage1Session?.destroy?.();
+  } catch {
+    // ignore
+  }
+  try {
+    cachedNanoStage2Session?.destroy?.();
+  } catch {
+    // ignore
+  }
+  cachedNanoStage1Session = null;
+  cachedNanoStage2Session = null;
+  cachedFirebaseOnDeviceStage1 = null;
+  cachedFirebaseOnDeviceStage2 = null;
+  availabilityCache.clear();
+  stage1Cache.clear();
+  stage2Cache.clear();
+  ttsAudioCache.clear();
+}
+
 function getChromePromptApi(): ChromeLanguageModelStatic | null {
   if (typeof window === 'undefined') return null;
   if (window.LanguageModel && typeof window.LanguageModel.create === 'function') {
@@ -70,6 +176,163 @@ function getChromePromptApi(): ChromeLanguageModelStatic | null {
     return window.ai.languageModel;
   }
   return null;
+}
+
+async function getCachedNanoAvailability(
+  promptApi: ChromeLanguageModelStatic | null
+): Promise<HybridCapabilities['nanoStatus']> {
+  if (!promptApi) return 'unavailable';
+  const cached = availabilityCache.get('nano_status');
+  if (cached) return cached;
+
+  let status: HybridCapabilities['nanoStatus'] = 'unavailable';
+  if (promptApi.availability) {
+    try {
+      status = await promptApi.availability({
+        expectedInputs: [{ type: 'text', languages: ['en'] }],
+        expectedOutputs: [{ type: 'text', languages: ['en'] }],
+      });
+    } catch {
+      try {
+        status = await promptApi.availability();
+      } catch {
+        status = 'unavailable';
+      }
+    }
+  } else {
+    status = 'downloadable';
+  }
+
+  availabilityCache.set('nano_status', status);
+  return status;
+}
+
+async function createChromeNanoBaseSession(
+  promptApi: ChromeLanguageModelStatic,
+  systemText: string,
+  expectedOutputLanguages: string[] = ['en']
+): Promise<ChromeLanguageModelSession> {
+  if (!promptApi.create) {
+    throw new Error('Chrome LanguageModel.create unavailable');
+  }
+
+  // Prefer Chrome v139+ initialPrompts API, gracefully fall back to systemPrompt on older builds
+  try {
+    return await promptApi.create({
+      initialPrompts: [{ role: 'system', content: systemText }],
+      expectedInputs: [{ type: 'text', languages: ['en'] }],
+      expectedOutputs: [{ type: 'text', languages: expectedOutputLanguages }],
+      temperature: 0.1,
+      topK: 3,
+    });
+  } catch {
+    return await promptApi.create({
+      systemPrompt: systemText,
+      temperature: 0.1,
+      topK: 3,
+    });
+  }
+}
+
+async function promptWithCachedNanoSession(params: {
+  slot: 'stage1' | 'stage2';
+  systemText: string;
+  userPrompt: string;
+  responseConstraint?: object;
+  timeoutMs?: number;
+}): Promise<string> {
+  const promptApi = getChromePromptApi();
+  if (!promptApi?.create) {
+    throw new Error('Chrome Prompt API unavailable');
+  }
+
+  let baseSession =
+    params.slot === 'stage1' ? cachedNanoStage1Session : cachedNanoStage2Session;
+
+  if (!baseSession) {
+    baseSession = await createChromeNanoBaseSession(promptApi, params.systemText);
+    if (params.slot === 'stage1') {
+      cachedNanoStage1Session = baseSession;
+    } else {
+      cachedNanoStage2Session = baseSession;
+    }
+  }
+
+  // Clone the warm base session so system-prompt KV cache is reused and every prompt stays isolated
+  let workingSession: ChromeLanguageModelSession;
+  let shouldDestroyWorking = false;
+
+  if (typeof baseSession.clone === 'function') {
+    try {
+      workingSession = await baseSession.clone();
+      shouldDestroyWorking = true;
+    } catch {
+      // Base session may have been evicted by browser memory pressure; recreate cleanly
+      try {
+        baseSession.destroy?.();
+      } catch {
+        // ignore
+      }
+      const fresh = await createChromeNanoBaseSession(promptApi, params.systemText);
+      if (params.slot === 'stage1') {
+        cachedNanoStage1Session = fresh;
+      } else {
+        cachedNanoStage2Session = fresh;
+      }
+      workingSession = typeof fresh.clone === 'function' ? await fresh.clone() : fresh;
+      shouldDestroyWorking = workingSession !== fresh;
+    }
+  } else {
+    workingSession = baseSession;
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId =
+    controller &&
+    setTimeout(
+      () => controller.abort(),
+      params.timeoutMs ?? TOKEN_BUDGETS.NANO_PROMPT_TIMEOUT_MS
+    );
+
+  try {
+    if (params.responseConstraint) {
+      try {
+        return await workingSession.prompt(params.userPrompt, {
+          responseConstraint: params.responseConstraint,
+          signal: controller?.signal,
+        });
+      } catch (err) {
+        // If AbortError/Timeout, do not retry; otherwise retry once without responseConstraint
+        if (controller?.signal.aborted) throw err;
+      }
+    }
+
+    return await workingSession.prompt(
+      params.userPrompt,
+      controller ? { signal: controller.signal } : undefined
+    );
+  } catch (err) {
+    // On failure (e.g. QuotaExceededError or crashed session), drop cached base so next call starts fresh
+    if (!shouldDestroyWorking) {
+      try {
+        workingSession.destroy?.();
+      } catch {
+        // ignore
+      }
+      if (params.slot === 'stage1') cachedNanoStage1Session = null;
+      else cachedNanoStage2Session = null;
+    }
+    throw err;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (shouldDestroyWorking) {
+      try {
+        workingSession.destroy?.();
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 /**
@@ -98,7 +361,9 @@ export function getFirebaseAiInstance(): AI | null {
     }
 
     if (!appCheckInitialized && typeof window !== 'undefined') {
-      if (FIREBASE_CONFIG.appCheckDebug) {
+      const host = window.location?.hostname || '';
+      const isLocalHost = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+      if (FIREBASE_CONFIG.appCheckDebug && isLocalHost) {
         window.FIREBASE_APPCHECK_DEBUG_TOKEN = true;
       }
       if (isAppCheckConfigured() && FIREBASE_CONFIG.recaptchaSiteKey !== '$API_KEY') {
@@ -123,17 +388,7 @@ export async function detectHybridCapabilities(
   simulateOffline: boolean
 ): Promise<HybridCapabilities> {
   const promptApi = getChromePromptApi();
-  let nanoStatus: HybridCapabilities['nanoStatus'] = 'unavailable';
-
-  if (promptApi?.availability) {
-    try {
-      nanoStatus = await promptApi.availability();
-    } catch {
-      nanoStatus = 'unavailable';
-    }
-  } else if (promptApi) {
-    nanoStatus = 'downloadable';
-  }
+  const nanoStatus = await getCachedNanoAvailability(promptApi);
 
   const browserOffline =
     typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -155,6 +410,8 @@ export async function detectHybridCapabilities(
 export async function warmUpOnDeviceModel(
   onProgress?: (percent: number) => void
 ): Promise<{ ready: boolean; message: string }> {
+  availabilityCache.clear();
+
   const ai = getFirebaseAiInstance();
   if (ai) {
     try {
@@ -164,6 +421,7 @@ export async function warmUpOnDeviceModel(
       await onDeviceModel.initializeDeviceModel((val) => {
         onProgress?.(Math.round(val * 100));
       });
+      availabilityCache.set('nano_status', 'available');
       return { ready: true, message: 'Gemini Nano is ready on this device.' };
     } catch {
       // Fall through to direct Chrome Prompt API check
@@ -174,6 +432,7 @@ export async function warmUpOnDeviceModel(
   if (promptApi?.create) {
     try {
       const session = await promptApi.create({
+        initialPrompts: [{ role: 'system', content: NANO_PII_SYSTEM_PROMPT }],
         monitor(m) {
           m.addEventListener('downloadprogress', (event: Event) => {
             const e = event as unknown as { loaded?: number; total?: number };
@@ -187,7 +446,10 @@ export async function warmUpOnDeviceModel(
           });
         },
       });
-      session.destroy?.();
+      // Keep this warmed session cached for instant Stage 1 .clone() reuse!
+      cachedNanoStage1Session?.destroy?.();
+      cachedNanoStage1Session = session;
+      availabilityCache.set('nano_status', 'available');
       return { ready: true, message: 'Chrome Gemini Nano is ready on this device.' };
     } catch {
       return {
@@ -205,175 +467,168 @@ export async function warmUpOnDeviceModel(
   };
 }
 
-function parseNanoEntityJson(
-  rawResponse: string
-): Array<{ text: string; category: PiiCategory }> {
-  try {
-    const start = rawResponse.indexOf('[');
-    const end = rawResponse.lastIndexOf(']');
-    if (start === -1 || end === -1) return [];
-    const parsed = JSON.parse(rawResponse.slice(start, end + 1)) as Array<{
-      text?: unknown;
-      category?: unknown;
-    }>;
-    const validCategories: PiiCategory[] = [
-      'NAME',
-      'SSN',
-      'PHONE',
-      'EMAIL',
-      'ADDRESS',
-      'ACCOUNT',
-      'ZIP',
-    ];
-    return parsed
-      .filter(
-        (item): item is { text: string; category: PiiCategory } =>
-          typeof item?.text === 'string' &&
-          item.text.trim().length >= 2 &&
-          typeof item?.category === 'string' &&
-          validCategories.includes(item.category.toUpperCase() as PiiCategory)
-      )
-      .map((item) => ({
-        text: item.text.trim(),
-        category: item.category.toUpperCase() as PiiCategory,
-      }));
-  } catch {
-    return [];
+function mergeUniqueEntities(
+  target: Map<string, { text: string; category: PiiCategory }>,
+  incoming: Array<{ text: string; category: PiiCategory }>
+): void {
+  for (const item of incoming) {
+    const key = `${item.category}:${item.text.toLowerCase()}`;
+    if (!target.has(key)) {
+      target.set(key, item);
+    }
   }
+}
+
+function countExternalResourceEntries(): number {
+  if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') {
+    return 0;
+  }
+  const origin =
+    typeof window !== 'undefined' && window.location ? window.location.origin : '';
+  return performance.getEntriesByType('resource').filter((entry) => {
+    const name = entry.name || '';
+    if (!name.startsWith('http')) return false;
+    return origin ? !name.startsWith(origin) : true;
+  }).length;
 }
 
 /**
  * STAGE 1: Strictly On-Device PII Extraction + Mandatory Deterministic Regex Pass.
- * Raw lease text NEVER leaves the browser during Stage 1.
+ * - Uses paragraph-aware chunking so multi-page leases stay safely inside Gemini Nano's token window.
+ * - Reuses warm cached Gemini Nano sessions via `.clone()` and caches results by content hash.
+ * - Raw lease text NEVER leaves the browser during Stage 1.
  */
-export async function runStage1OnDeviceRedaction(rawLeaseText: string): Promise<{
+export async function runStage1OnDeviceRedaction(
+  rawLeaseText: string,
+  onProgress?: (done: number, total: number) => void
+): Promise<{
   spans: RedactionSpan[];
   source: InferenceOrigin;
   nanoEntityCount: number;
   regexEntityCount: number;
+  externalRequestsCount?: number;
 }> {
-  let nanoEntities: Array<{ text: string; category: PiiCategory }> = [];
-  let stage1Source: InferenceOrigin = 'LOCAL_FALLBACK';
+  const beforeExternalRequests = countExternalResourceEntries();
+  const cacheKey = hashString(rawLeaseText);
+  const cached = stage1Cache.get(cacheKey);
+  if (cached) {
+    return {
+      ...cached,
+      spans: cached.spans.map((s) => ({ ...s })),
+      externalRequestsCount: 0,
+    };
+  }
 
-  const prompt = `Extract ONLY personal identifying information (names of people/companies, street addresses, SSNs, phone numbers, emails, account/ID numbers, ZIP codes) from this rental lease snippet. Return ONLY a JSON array of objects like [{"text":"exact substring","category":"NAME|ADDRESS|SSN|PHONE|EMAIL|ACCOUNT|ZIP"}]. Do not explain.\n\n${rawLeaseText.slice(0, 6000)}`;
+  const chunks = chunkLeaseTextForNano(rawLeaseText);
+  const collectedNano = new Map<string, { text: string; category: PiiCategory }>();
+  let stage1Source: InferenceOrigin = 'LOCAL_FALLBACK';
 
   // Path A: Firebase AI Logic Hybrid SDK in strict ONLY_ON_DEVICE mode
   const ai = getFirebaseAiInstance();
-  if (ai) {
+  if (ai && chunks.length > 0) {
     try {
-      const onlyOnDeviceModel = getGenerativeModel(ai, {
-        mode: InferenceMode.ONLY_ON_DEVICE,
-        onDeviceParams: {
-          createOptions: {
-            expectedInputs: [{ type: 'text', languages: ['en'] }],
-            expectedOutputs: [{ type: 'text', languages: ['en'] }],
+      if (!cachedFirebaseOnDeviceStage1) {
+        cachedFirebaseOnDeviceStage1 = getGenerativeModel(ai, {
+          mode: InferenceMode.ONLY_ON_DEVICE,
+          onDeviceParams: {
+            createOptions: {
+              initialPrompts: [
+                {
+                  role: 'system',
+                  content: [{ type: 'text', value: NANO_PII_SYSTEM_PROMPT }],
+                },
+              ],
+              expectedInputs: [{ type: 'text', languages: ['en'] }],
+              expectedOutputs: [{ type: 'text', languages: ['en'] }],
+            },
+            promptOptions: {
+              responseConstraint: NANO_PII_JSON_SCHEMA,
+            },
           },
-        },
-      });
-      const result = await onlyOnDeviceModel.generateContent(prompt);
-      const responseText = result.response.text();
-      nanoEntities = parseNanoEntityJson(responseText);
-      stage1Source =
-        result.response.inferenceSource === InferenceSource.ON_DEVICE
-          ? 'ON_DEVICE'
-          : 'ON_DEVICE';
+        });
+      }
+
+      let anyOnDeviceSuccess = false;
+      for (let i = 0; i < chunks.length; i += 1) {
+        onProgress?.(i + 1, chunks.length);
+        const result = await cachedFirebaseOnDeviceStage1.generateContent(
+          buildStage1PiiPrompt(chunks[i].text)
+        );
+        if (result.response.inferenceSource === InferenceSource.ON_DEVICE) {
+          anyOnDeviceSuccess = true;
+          mergeUniqueEntities(collectedNano, parseNanoEntityJson(result.response.text()));
+        }
+      }
+      if (anyOnDeviceSuccess) {
+        stage1Source = 'ON_DEVICE';
+      }
     } catch {
+      cachedFirebaseOnDeviceStage1 = null;
       // Strictly never fall back to cloud for raw PII; try native Chrome Prompt API next
     }
   }
 
-  // Path B: Direct Chrome Prompt API (works on-device even while $API_KEY is unset)
-  if (stage1Source !== 'ON_DEVICE') {
+  // Path B: Direct Chrome Prompt API with warm cached session + .clone() (works even while $API_KEY is unset)
+  if (stage1Source !== 'ON_DEVICE' && chunks.length > 0) {
     const promptApi = getChromePromptApi();
     if (promptApi?.create) {
-      try {
-        const avail = promptApi.availability ? await promptApi.availability() : 'available';
-        if (avail === 'available') {
-          const session = await promptApi.create({
-            systemPrompt:
-              'You extract PII entities from text as a strict JSON array. Return only valid JSON.',
-          });
-          const out = await session.prompt(prompt);
-          session.destroy?.();
-          nanoEntities = parseNanoEntityJson(out);
+      const avail = await getCachedNanoAvailability(promptApi);
+      if (avail === 'available') {
+        try {
+          for (let i = 0; i < chunks.length; i += 1) {
+            onProgress?.(i + 1, chunks.length);
+            const out = await promptWithCachedNanoSession({
+              slot: 'stage1',
+              systemText: NANO_PII_SYSTEM_PROMPT,
+              userPrompt: buildStage1PiiPrompt(chunks[i].text),
+              responseConstraint: NANO_PII_JSON_SCHEMA,
+            });
+            mergeUniqueEntities(collectedNano, parseNanoEntityJson(out));
+          }
           stage1Source = 'ON_DEVICE';
+        } catch {
+          // Fall through safely to Layer 2 deterministic regex
         }
-      } catch {
-        // Fall through safely to Layer 2 deterministic regex
       }
     }
   }
 
-  // Layer 2 ALWAYS runs deterministically after Layer 1
-  const spans = buildTwoLayerRedactions(rawLeaseText, nanoEntities);
+  // Layer 2 ALWAYS runs deterministically after Layer 1 (and filters Nano false positives)
+  const spans = buildTwoLayerRedactions(rawLeaseText, Array.from(collectedNano.values()));
   const nanoEntityCount = spans.filter((s) => s.source === 'nano').length;
   const regexEntityCount = spans.filter((s) => s.source === 'regex').length;
+  const externalRequestsCount = Math.max(
+    0,
+    countExternalResourceEntries() - beforeExternalRequests
+  );
 
-  return {
+  const result = {
     spans,
     source: stage1Source,
     nanoEntityCount,
     regexEntityCount,
+    externalRequestsCount,
   };
-}
 
-const LANGUAGE_NAMES: Record<LanguageCode, string> = {
-  en: 'English',
-  es: 'Spanish',
-  fr: 'French',
-};
-
-function parseCloudFlagsJson(
-  rawText: string,
-  fallbackFlags: LeaseCheckFlag[]
-): { summary?: string; flags?: LeaseCheckFlag[] } | null {
-  try {
-    const start = rawText.indexOf('{');
-    const end = rawText.lastIndexOf('}');
-    if (start === -1 || end === -1) return null;
-    const parsed = JSON.parse(rawText.slice(start, end + 1)) as {
-      summary?: string;
-      flags?: Array<Partial<LeaseCheckFlag>>;
-    };
-    if (!Array.isArray(parsed.flags)) return null;
-
-    const validFlags: LeaseCheckFlag[] = parsed.flags
-      .filter((f) => typeof f.title === 'string' && typeof f.plainLanguage === 'string')
-      .map((f, i) => ({
-        id: f.id || `cloud_flag_${i}`,
-        severity:
-          f.severity === 'high' || f.severity === 'clarify' || f.severity === 'standard'
-            ? f.severity
-            : 'clarify',
-        category: f.category || 'Lease Clause',
-        title: f.title!,
-        plainLanguage: f.plainLanguage!,
-        quotedClause:
-          f.quotedClause ||
-          fallbackFlags[i]?.quotedClause ||
-          'Referenced in anonymized lease terms.',
-        sectionRef: f.sectionRef || fallbackFlags[i]?.sectionRef || 'Lease Terms',
-        typicalComparison:
-          f.typicalComparison ||
-          'General note: Typical lease terms vary by local law; verify local tenant rules.',
-        questionForLandlord:
-          f.questionForLandlord ||
-          'Could you please clarify how this clause applies in writing before I sign?',
-      }));
-
-    return {
-      summary: typeof parsed.summary === 'string' ? parsed.summary : undefined,
-      flags: validFlags,
-    };
-  } catch {
-    return null;
+  if (rawLeaseText.trim().length > 0) {
+    stage1Cache.set(cacheKey, {
+      spans: spans.map((s) => ({ ...s })),
+      source: stage1Source,
+      nanoEntityCount,
+      regexEntityCount,
+    });
   }
+
+  return result;
 }
 
 /**
  * STAGE 2: Analyzes ONLY the user-approved AnonymizedLeaseFacts JSON.
- * Uses Firebase AI Logic Hybrid Inference (PREFER_IN_CLOUD or PREFER_ON_DEVICE
- * depending on user choice) with automatic offline fallback.
+ * - Enforces a hard runtime PII leak gate before any cloud call.
+ * - Enforces model-specific token budgets (Nano vs Cloud).
+ * - Supports direct Chrome Gemini Nano Stage 2 inference (offline or on-device mode) via cached `.clone()` sessions.
+ * - Post-processes every AI verdict through sanitize + grounding + high-severity recall safeguards.
+ * - Caches verdicts in a bounded LRU cache.
  */
 export async function runStage2FactsAnalysis(
   facts: AnonymizedLeaseFacts,
@@ -381,8 +636,29 @@ export async function runStage2FactsAnalysis(
     stage1Source: InferenceOrigin;
     preferOnDeviceOnly: boolean;
     simulateOffline: boolean;
+    spans?: RedactionSpan[];
   }
 ): Promise<AnalysisReport> {
+  const isOffline =
+    options.simulateOffline ||
+    (typeof navigator !== 'undefined' && navigator.onLine === false);
+
+  const cacheKey = hashString(
+    JSON.stringify({
+      facts,
+      preferOnDeviceOnly: options.preferOnDeviceOnly,
+      isOffline,
+      stage1Source: options.stage1Source,
+    })
+  );
+  const cachedReport = stage2Cache.get(cacheKey);
+  if (cachedReport) {
+    return {
+      ...cachedReport,
+      flags: cachedReport.flags.map((f) => ({ ...f })),
+    };
+  }
+
   const baseline = analyzeFactsLocally(
     facts,
     options.stage1Source,
@@ -392,65 +668,154 @@ export async function runStage2FactsAnalysis(
       : 'Local Fallback Engine (Connect Firebase $API_KEY for Cloud Gemini)'
   );
 
-  const isOffline =
-    options.simulateOffline ||
-    (typeof navigator !== 'undefined' && navigator.onLine === false);
+  // Direct Chrome Gemini Nano Stage 2 helper (used when offline, preferOnDeviceOnly, or Firebase unset)
+  const tryDirectChromeNanoVerdict = async (): Promise<AnalysisReport | null> => {
+    const promptApi = getChromePromptApi();
+    if (!promptApi?.create) return null;
+    const avail = await getCachedNanoAvailability(promptApi);
+    if (avail !== 'available') return null;
 
+    try {
+      const { facts: nanoFacts } = trimFactsToTokenBudget(
+        facts,
+        TOKEN_BUDGETS.NANO_STAGE2_FACTS_MAX_TOKENS
+      );
+      const out = await promptWithCachedNanoSession({
+        slot: 'stage2',
+        systemText: STAGE2_SYSTEM_INSTRUCTION,
+        userPrompt: buildStage2VerdictPrompt(nanoFacts),
+      });
+      const validated = validateAndMergeVerdict(out, baseline, nanoFacts);
+      if (!validated) return null;
+
+      return {
+        id: `rep_${Date.now()}`,
+        flags: validated.flags,
+        summary: validated.summary,
+        facts,
+        stage1Source: options.stage1Source,
+        stage2Source: 'ON_DEVICE',
+        modelUsed: isOffline
+          ? 'Gemini Nano (Offline On-Device · Zero Network)'
+          : 'Gemini Nano (On-Device Cached Session)',
+        generatedAt: new Date().toISOString(),
+        disclaimer: DISCLAIMERS[facts.language],
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  // Offline path: try on-device Chrome Gemini Nano first, otherwise deterministic offline engine
   if (isOffline) {
-    return {
+    const nanoOffline = await tryDirectChromeNanoVerdict();
+    const offlineReport = nanoOffline ?? {
       ...baseline,
       stage2Source: options.stage1Source === 'ON_DEVICE' ? 'ON_DEVICE' : 'LOCAL_FALLBACK',
       modelUsed: 'Offline Deterministic Analyzer (Zero Network Traffic)',
     };
+    stage2Cache.set(cacheKey, offlineReport);
+    return offlineReport;
+  }
+
+  const budgetLimit = options.preferOnDeviceOnly
+    ? TOKEN_BUDGETS.NANO_STAGE2_FACTS_MAX_TOKENS
+    : TOKEN_BUDGETS.CLOUD_STAGE2_FACTS_MAX_TOKENS;
+
+  const { facts: budgetedFacts } = trimFactsToTokenBudget(facts, budgetLimit);
+  const serializedFacts = JSON.stringify(budgetedFacts);
+
+  // HARD RUNTIME PRIVACY GATE: Never transmit outbound JSON if ANY active redacted value or raw PII pattern slips through
+  if (!options.preferOnDeviceOnly) {
+    const leakAudit = auditPayloadForLeaks(serializedFacts, options.spans ?? []);
+    if (!leakAudit.passed) {
+      const nanoSafe = await tryDirectChromeNanoVerdict();
+      return (
+        nanoSafe ?? {
+          ...baseline,
+          modelUsed: 'Local Safety Gate (Blocked Unredacted Pattern Before Cloud)',
+        }
+      );
+    }
   }
 
   const ai = getFirebaseAiInstance();
+
+  // On-device-only mode without Firebase configured -> still run direct Chrome Gemini Nano!
   if (!ai) {
-    return baseline;
+    const nanoLocal = await tryDirectChromeNanoVerdict();
+    const finalLocal = nanoLocal ?? baseline;
+    stage2Cache.set(cacheKey, finalLocal);
+    return finalLocal;
   }
 
-  const cloudModelName = 'gemini-3.8-flash';
-  const prompt = `You are PrivLens, a calm, helpful rental-lease explainer.
-IMPORTANT SAFETY RULES:
-- This is NOT legal advice. Label findings as "things to check".
-- NEVER say "this is safe" or "this is legal". If there are no issues, return an empty flags array and say "${NO_FLAGS_TEXT[facts.language]}".
-- Write ALL text values in ${LANGUAGE_NAMES[facts.language]}.
-- Every flag MUST quote the exact redacted clause snippet from the JSON below so the user can verify it.
-- Include a polite, ready-to-send "questionForLandlord" for every flag.
-- Return ONLY valid JSON with shape: {"summary": string, "flags": [{"id": string, "severity": "high"|"clarify"|"standard", "category": string, "title": string, "plainLanguage": string, "quotedClause": string, "sectionRef": string, "typicalComparison": string, "questionForLandlord": string}]}.
-
-ANONYMIZED LEASE FACTS JSON:
-${JSON.stringify(facts)}`;
+  const cloudModelName = AI_MODEL_CONFIG.cloudTextModel;
+  const userPrompt = buildStage2VerdictPrompt(budgetedFacts);
 
   try {
-    const hybridModel = getGenerativeModel(ai, {
-      mode: options.preferOnDeviceOnly
-        ? InferenceMode.ONLY_ON_DEVICE
-        : InferenceMode.PREFER_IN_CLOUD,
-      inCloudParams: {
-        model: cloudModelName,
-        generationConfig: {
-          responseMimeType: 'application/json',
-          temperature: 0.2,
+    let hybridModel: GenerativeModel;
+    if (options.preferOnDeviceOnly) {
+      if (!cachedFirebaseOnDeviceStage2) {
+        cachedFirebaseOnDeviceStage2 = getGenerativeModel(ai, {
+          mode: InferenceMode.ONLY_ON_DEVICE,
+          onDeviceParams: {
+            createOptions: {
+              initialPrompts: [
+                {
+                  role: 'system',
+                  content: [{ type: 'text', value: STAGE2_SYSTEM_INSTRUCTION }],
+                },
+              ],
+              expectedInputs: [{ type: 'text', languages: ['en'] }],
+              expectedOutputs: [{ type: 'text', languages: ['en'] }],
+            },
+          },
+        });
+      }
+      hybridModel = cachedFirebaseOnDeviceStage2;
+    } else {
+      // Omit deprecated temperature/topP/topK for gemini-4-* models per Gemini SDK guidance
+      const isGemini4 = cloudModelName.startsWith('gemini-4-');
+      hybridModel = getGenerativeModel(ai, {
+        mode: InferenceMode.PREFER_IN_CLOUD,
+        inCloudParams: {
+          model: cloudModelName,
+          systemInstruction: STAGE2_SYSTEM_INSTRUCTION,
+          generationConfig: isGemini4
+            ? { responseMimeType: 'application/json' }
+            : { responseMimeType: 'application/json', temperature: 0.2 },
         },
-      },
-    });
+        onDeviceParams: {
+          createOptions: {
+            initialPrompts: [
+              {
+                role: 'system',
+                content: [{ type: 'text', value: STAGE2_SYSTEM_INSTRUCTION }],
+              },
+            ],
+            expectedInputs: [{ type: 'text', languages: ['en'] }],
+            expectedOutputs: [{ type: 'text', languages: ['en'] }],
+          },
+        },
+      });
+    }
 
-    const result = await hybridModel.generateContent(prompt);
+    const result = await hybridModel.generateContent(userPrompt);
     const source: InferenceOrigin =
       result.response.inferenceSource === InferenceSource.ON_DEVICE
         ? 'ON_DEVICE'
         : 'IN_CLOUD';
 
-    const parsed = parseCloudFlagsJson(result.response.text(), baseline.flags);
-    if (parsed && parsed.flags) {
-      return {
+    const validated = validateAndMergeVerdict(
+      result.response.text(),
+      baseline,
+      budgetedFacts
+    );
+    if (validated) {
+      const report: AnalysisReport = {
         id: `rep_${Date.now()}`,
-        flags: parsed.flags,
-        summary:
-          parsed.flags.length === 0
-            ? NO_FLAGS_TEXT[facts.language]
-            : parsed.summary || baseline.summary,
+        flags: validated.flags,
+        summary: validated.summary,
         facts,
         stage1Source: options.stage1Source,
         stage2Source: source,
@@ -461,12 +826,18 @@ ${JSON.stringify(facts)}`;
         generatedAt: new Date().toISOString(),
         disclaimer: DISCLAIMERS[facts.language],
       };
+      stage2Cache.set(cacheKey, report);
+      return report;
     }
   } catch {
-    // Graceful fallback keeps the app 100% usable even if quota, App Check, or network fails
+    cachedFirebaseOnDeviceStage2 = null;
+    // Graceful fallback: try direct Chrome Nano before deterministic baseline
   }
 
-  return baseline;
+  const nanoFallback = await tryDirectChromeNanoVerdict();
+  const finalReport = nanoFallback ?? baseline;
+  stage2Cache.set(cacheKey, finalReport);
+  return finalReport;
 }
 
 // Active audio controller so clicking another clause stops previous playback cleanly
@@ -482,10 +853,27 @@ export function stopActiveAudio(): void {
   }
 }
 
+let sharedAudioCtx: AudioContext | null = null;
+
+function getSharedAudioContext(): AudioContext {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+    sharedAudioCtx = new AudioCtx({ sampleRate: 24000 });
+  }
+  if (sharedAudioCtx.state === 'suspended') {
+    void sharedAudioCtx.resume();
+  }
+  return sharedAudioCtx;
+}
+
 function playPcmBase64(base64Data: string, onEnd: () => void): () => void {
   const binary = atob(base64Data);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
+  // Ensure even byte length so Int16Array never throws RangeError on odd PCM payloads
+  const evenByteLen = binary.length - (binary.length % 2);
+  const bytes = new Uint8Array(evenByteLen);
+  for (let i = 0; i < evenByteLen; i += 1) {
     bytes[i] = binary.charCodeAt(i);
   }
   const int16 = new Int16Array(bytes.buffer);
@@ -494,17 +882,16 @@ function playPcmBase64(base64Data: string, onEnd: () => void): () => void {
     float32[i] = int16[i] / 32768;
   }
 
-  const AudioCtx =
-    window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const ctx = new AudioCtx({ sampleRate: 24000 });
-  const buffer = ctx.createBuffer(1, float32.length, 24000);
-  buffer.copyToChannel(float32, 0);
+  const ctx = getSharedAudioContext();
+  const buffer = ctx.createBuffer(1, Math.max(1, float32.length), 24000);
+  if (float32.length > 0) {
+    buffer.copyToChannel(float32, 0);
+  }
 
   const source = ctx.createBufferSource();
   source.buffer = buffer;
   source.connect(ctx.destination);
   source.onended = () => {
-    void ctx.close();
     onEnd();
   };
   source.start();
@@ -512,7 +899,7 @@ function playPcmBase64(base64Data: string, onEnd: () => void): () => void {
   return () => {
     try {
       source.stop();
-      void ctx.close();
+      source.disconnect();
     } catch {
       // already stopped
     }
@@ -521,9 +908,9 @@ function playPcmBase64(base64Data: string, onEnd: () => void): () => void {
 
 /**
  * Per-clause "Read this aloud" audio player.
- * Uses Firebase AI Logic Gemini Native Audio TTS (gemini-3.1-flash-tts-preview)
- * with Director's Notes when connected & online, with instant fallback to
- * browser Web Speech API (supporting slow-paced 0.78x mode for accessibility).
+ * Uses Firebase AI Logic Gemini Native Audio TTS (gemini-3.8-flash-lite-tts)
+ * with Director's Notes and LRU PCM caching to save API quota, with instant
+ * offline fallback to browser Web Speech API (supporting 0.78x slow pace).
  */
 export async function speakClauseAloud(params: {
   text: string;
@@ -542,6 +929,18 @@ export async function speakClauseAloud(params: {
     fr: 'Information générale uniquement, ceci n’est pas un avis juridique. ',
   };
   const fullScript = `${spokenPrefix[language]}${text}`;
+  const ttsKey = hashString(`${language}|${slowPace ? 'slow' : 'normal'}|${fullScript}`);
+
+  // Replay instantly from LRU audio cache even if offline!
+  const cachedPcm = ttsAudioCache.get(ttsKey);
+  if (cachedPcm) {
+    onStart?.('Gemini TTS · Cached Audio');
+    activeAudioStop = playPcmBase64(cachedPcm, () => {
+      activeAudioStop = null;
+      onEnd?.();
+    });
+    return;
+  }
 
   const isOffline =
     simulateOffline ||
@@ -549,11 +948,11 @@ export async function speakClauseAloud(params: {
 
   const ai = !isOffline ? getFirebaseAiInstance() : null;
 
-  // Attempt Firebase AI Logic Gemini Native Audio TTS first when configured
+  // Attempt Firebase AI Logic Gemini Native Audio TTS when configured
   if (ai) {
     try {
       const ttsModel = getGenerativeModel(ai, {
-        model: 'gemini-3.1-flash-tts-preview',
+        model: AI_MODEL_CONFIG.cloudTtsModel,
         generationConfig: {
           responseModalities: [ResponseModality.AUDIO],
           speechConfig: {
@@ -581,6 +980,7 @@ ${fullScript}`;
       ) as { inlineData?: { data: string; mimeType?: string } } | undefined;
 
       if (audioPart?.inlineData?.data) {
+        ttsAudioCache.set(ttsKey, audioPart.inlineData.data);
         onStart?.('Gemini TTS · Firebase AI Logic');
         activeAudioStop = playPcmBase64(audioPart.inlineData.data, () => {
           activeAudioStop = null;

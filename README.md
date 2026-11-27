@@ -9,15 +9,16 @@ PrivLens helps renters understand dense rental leases in plain language (**Engli
 ## Why Hybrid AI? (Two-Stage Privacy Firewall)
 
 1. **Stage 1 — Strictly On-Device Redaction (`InferenceMode.ONLY_ON_DEVICE` + Deterministic Regex):**
-   - Runs **Gemini Nano** locally inside Chrome Desktop (v139+) via the Firebase AI Logic Web SDK (`firebase/ai`).
-   - Always runs a **Layer 2 deterministic regex pass** afterward to catch SSNs, emails, phone numbers, bank/account numbers, street addresses, ZIP codes, and labeled names.
+   - Accepts pasted text or **100% client-side `.pdf` / `.txt` uploads** (parsed locally in-browser via a bundled `pdfjs-dist` worker — no file upload to any server).
+   - Runs **Gemini Nano** locally inside Chrome Desktop (v139+) via the Firebase AI Logic Web SDK (`firebase/ai`) or Chrome Prompt API (`LanguageModel`) with paragraph-aware chunking and warm session cloning.
+   - Always runs a **Layer 2 deterministic regex pass** afterward to catch SSNs, UK National Insurance Numbers, emails, US/international phone numbers, bank/account numbers, street addresses, PO boxes, DOBs, ZIP codes, and labeled names.
    - Users inspect inline highlighted tokens (`[NAME_1]`, `[SSN_1]`, `[ADDRESS_1]`), manually add missed redactions or restore false positives, and inspect the **exact compact anonymized JSON payload** before anything leaves their browser.
-   - A live **Zero-Leak Audit** verifies 0 raw PII patterns appear in the outbound JSON before enabling the approval button.
+   - A live **Zero-Leak Audit** (plus a hard runtime leak gate in Stage 2) verifies 0 raw PII patterns or unredacted surnames appear in the outbound JSON before enabling the approval button, and reports live Stage 1 external network calls (`0`).
 
 2. **Stage 2 — Approved Facts to Cloud Gemini (`InferenceMode.PREFER_IN_CLOUD`) + Per-Clause Audio:**
-   - Only compact structured JSON facts (monthly rent, deposit, lease term, notice period, late fee, anonymized clause snippets) are sent after explicit user approval.
-   - Uses **Firebase AI Logic** (`gemini-3.8-flash`) for plain-language explanations, grounded clause quotes, ready-to-send landlord questions, and **Gemini Native Audio TTS** (`gemini-3.1-flash-tts-preview` with calm Director's Notes) for accessible per-clause read-aloud.
-   - Works gracefully even when offline or when Gemini Nano is unavailable, with an automatic local deterministic fallback and browser Web Speech API slow-paced audio (`0.78x`).
+   - Only compact structured JSON facts (monthly rent, deposit, multi-currency `$`/`£`/`€`/`CA$`, lease term, notice period, late fee, anonymized clause snippets) are sent after explicit user approval.
+   - Uses **Firebase AI Logic** (`gemini-4-hydrogen`) for plain-language explanations, grounded clause quotes, ready-to-send landlord questions, and **Gemini Native Audio TTS** (`gemini-3.8-flash-lite-tts` with calm Director's Notes) for accessible per-clause read-aloud.
+   - Works gracefully even when offline or when Gemini Nano is unavailable, with an automatic region-aware local deterministic fallback and browser Web Speech API slow-paced audio (`0.78x`).
 
 ---
 
@@ -30,10 +31,10 @@ npm install
 npm run dev
 ```
 
-Run pure logic unit tests (redaction, leak audit, structured extraction, EN/ES/FR grounding):
+Run all pure logic unit tests (redaction, leak audit, Nano engine, structured extraction, EN/ES/FR grounding, renter tools):
 
 ```bash
-npx tsx --test src/lib/redaction.test.ts src/lib/leaseAnalyzer.test.ts
+npx tsx --test src/lib/*.test.ts src/landing/data/demoLease.test.ts
 ```
 
 ### 2. Enable Chrome On-Device Gemini Nano (Chrome Desktop v139+)
@@ -83,7 +84,8 @@ This repo includes `public/_redirects` and `public/_headers` for zero-config Clo
 ## Privacy & Safety Precautions
 
 - **Zero Raw-Text Logging:** Raw lease text is never sent to Firestore, analytics, or `console.log`.
-- **No Default Storage:** Nothing is saved to browser storage unless the user explicitly opts in to save the *anonymized summary only*. Clicking **Delete Everything** wipes all state and local storage immediately.
+- **Strict Security Headers (`public/_headers`):** Enforces Content-Security-Policy (CSP), HSTS, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and restrictive `Permissions-Policy` on Cloudflare Pages.
+- **No Default Lease Storage:** Raw lease text is never stored. Signing out or clicking **Delete Everything** wipes all in-memory Nano/AI caches, saved anonymized summaries, and local checklist data immediately.
 - **Not Legal Advice:** All outputs are labeled as *"Things to check — General informational guide only, not legal advice"* both visually and verbally in audio playback.
 
 ---

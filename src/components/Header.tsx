@@ -12,6 +12,7 @@ interface HeaderProps {
 
 const NAV_ITEMS = [
   { path: '/lease-check', label: 'Lease Check' },
+  { path: '/insights', label: 'Insights' },
   { path: '/privacy-firewall', label: 'Privacy Firewall' },
   { path: '/landlord-letters', label: 'Letters' },
   { path: '/move-in-checklist', label: 'Move-In' },

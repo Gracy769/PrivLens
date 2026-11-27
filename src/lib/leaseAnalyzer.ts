@@ -10,9 +10,24 @@ import type {
 
 function parseMoney(matchStr: string | undefined): number | null {
   if (!matchStr) return null;
-  const cleaned = matchStr.replace(/[$,\s]/g, '');
+  const cleaned = matchStr.replace(/(?:CA\$|US\$|[$£€,\s])/gi, '');
   const num = Number(cleaned);
   return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function detectCurrencySymbol(text: string, region: RegionCode): string {
+  if (/£\s*[\d,]+/.test(text) || /\bGBP\b/i.test(text)) return '£';
+  if (/€\s*[\d,]+/.test(text) || /\bEUR\b/i.test(text)) return '€';
+  if (/CA\$\s*[\d,]+/i.test(text) || /\bCAD\b/i.test(text)) return 'CA$';
+  if (/\$\s*[\d,]+/.test(text)) return region === 'ontario' ? 'CA$' : '$';
+  if (region === 'uk') return '£';
+  if (region === 'ontario') return 'CA$';
+  return '$';
+}
+
+export function formatLeaseMoney(amount: number | null, currencySymbol = '$'): string {
+  if (amount === null) return 'Not stated';
+  return `${currencySymbol}${amount.toLocaleString()}`;
 }
 
 interface ParsedSection {
@@ -86,16 +101,26 @@ export function extractLeaseFacts(
   const normalized = redactedText.replace(/\s+/g, ' ');
   const sections = splitIntoSections(redactedText);
 
-  // Rent
+  const currencySymbol = detectCurrencySymbol(normalized, region);
+
+  // Rent (supports $, £, €, CA$ and EN / ES / FR phrasing)
   const rentMatch =
-    normalized.match(/(?:monthly\s+rent(?:\s+of|\s+is)?|rent\s+is)\s*\$?([\d,]+(?:\.\d{2})?)/i) ||
-    normalized.match(/\$([\d,]+(?:\.\d{2})?)\s*(?:\/\s*mo|per\s+month)/i);
+    normalized.match(
+      /(?:monthly\s+rent(?:\s+of|\s+is)?|rent\s+is|loyer\s+mensuel|alquiler\s+mensual|renta\s+mensual)\s*[:=]?\s*(?:CA\$|US\$|[$£€])?\s*([\d,]+(?:\.\d{2})?)/i
+    ) ||
+    normalized.match(
+      /(?:CA\$|US\$|[$£€])\s*([\d,]+(?:\.\d{2})?)\s*(?:\/\s*mo|per\s+month|pcm|monthly|par\s+mois|al\s+mes)/i
+    );
   const monthlyRentUsd = parseMoney(rentMatch?.[1]);
 
-  // Security Deposit
+  // Security Deposit (EN / ES / FR)
   const depositMatch =
-    normalized.match(/(?:security\s+deposit(?:\s+of|\s+is)?)\s*\$?([\d,]+(?:\.\d{2})?)/i) ||
-    normalized.match(/(?:pays|pay)\s*\$([\d,]+(?:\.\d{2})?)\s+security\s+deposit/i);
+    normalized.match(
+      /(?:security\s+deposit|tenancy\s+deposit|d[ée]p[ôo]t\s+de\s+garantie|dep[óo]sito\s+de\s+seguridad)(?:\s+of|\s+is)?\s*[:=]?\s*(?:CA\$|US\$|[$£€])?\s*([\d,]+(?:\.\d{2})?)/i
+    ) ||
+    normalized.match(
+      /(?:pays|pay)\s*(?:CA\$|US\$|[$£€])?\s*([\d,]+(?:\.\d{2})?)\s+(?:security\s+|tenancy\s+)?deposit/i
+    );
   const securityDepositUsd = parseMoney(depositMatch?.[1]);
 
   const depositToRentRatio =
@@ -115,7 +140,9 @@ export function extractLeaseFacts(
 
   // Late fee
   const lateFeePercentMatch = normalized.match(/late\s+(?:fee|charge)[^.]{0,50}?(\d{1,2}(?:\.\d+)?)\s*%/i);
-  const lateFeeDollarMatch = normalized.match(/late\s+(?:fee|charge)[^.]{0,50}?\$([\d,]+(?:\.\d{2})?)/i);
+  const lateFeeDollarMatch = normalized.match(
+    /late\s+(?:fee|charge)[^.]{0,50}?(?:CA\$|US\$|[$£€])\s*([\d,]+(?:\.\d{2})?)/i
+  );
   const lateFeeDollar = parseMoney(lateFeeDollarMatch?.[1]);
   let lateFeePercentEstimate: number | null = lateFeePercentMatch
     ? Number(lateFeePercentMatch[1])
@@ -124,9 +151,9 @@ export function extractLeaseFacts(
     lateFeePercentEstimate = Number(((lateFeeDollar / monthlyRentUsd) * 100).toFixed(1));
   }
   const lateFeeDescription = lateFeePercentMatch
-    ? `${lateFeePercentMatch[1]}%${lateFeeDollar ? ` ($${lateFeeDollar})` : ''}`
+    ? `${lateFeePercentMatch[1]}%${lateFeeDollar ? ` (${currencySymbol}${lateFeeDollar})` : ''}`
     : lateFeeDollar
-    ? `$${lateFeeDollar}${lateFeePercentEstimate ? ` (~${lateFeePercentEstimate}%)` : ''}`
+    ? `${currencySymbol}${lateFeeDollar}${lateFeePercentEstimate ? ` (~${lateFeePercentEstimate}%)` : ''}`
     : null;
 
   // Grace period
@@ -173,6 +200,8 @@ export function extractLeaseFacts(
     { category: 'repairs_habitability', regex: /as-?is|repairs|habitable|maintenance/i },
     { category: 'subletting_early_exit', regex: /sublet|subleas|early\s+termination|breaking\s+the\s+lease/i },
     { category: 'joint_liability', regex: /jointly\s+and\s+severally/i },
+    { category: 'arbitration_waiver', regex: /binding\s+arbitration|waiv(?:e|es|ing)[^.]{0,40}jury\s+trial/i },
+    { category: 'attorney_fees', regex: /attorney'?s?\s+fees|legal\s+fees/i },
   ];
 
   const anonymizedClauses: LeaseClauseSnippet[] = [];
@@ -194,6 +223,7 @@ export function extractLeaseFacts(
     documentType: 'residential_rental_lease',
     region,
     language,
+    currencySymbol,
     monthlyRentUsd,
     securityDepositUsd,
     depositToRentRatio,
@@ -296,10 +326,55 @@ export function analyzeFactsLocally(
     });
   }
 
-  // 2. Non-refundable deposit / high deposit ratio
+  const cur = facts.currencySymbol || '$';
+
+  // Region-aware deposit cap thresholds (general informational guidance only)
+  const regionDepositRatioCap: Record<RegionCode, number> = {
+    general: 1.5,
+    california: 1.0, // CA AB 12 generally caps most residential deposits at 1 month
+    new_york: 1.0, // NY HSTPA generally caps residential deposits at 1 month
+    texas: 1.5,
+    ontario: 1.0, // Ontario RTA generally restricts deposits beyond last month's rent
+    uk: 1.25, // UK Tenant Fees Act generally caps deposits at 5 weeks (~1.15 months)
+  };
+  const regionDepositNote: Record<RegionCode, Record<LanguageCode, string>> = {
+    general: {
+      en: 'General note: Many regions limit security deposits to 1–2 months of rent and restrict non-refundable deposit deductions.',
+      es: 'Nota general: Muchas jurisdicciones limitan el depósito a 1–2 meses de alquiler y regulan los cargos no reembolsables.',
+      fr: 'Note générale : De nombreuses régions plafonnent le dépôt à 1–2 mois de loyer et encadrent les frais non remboursables.',
+    },
+    california: {
+      en: 'California context (general info, verify locally): California rules (AB 12) generally cap most residential security deposits at 1 month of rent and restrict non-refundable deposits.',
+      es: 'Contexto de California (info general): Las reglas en California suelen limitar la mayoría de los depósitos residenciales a 1 mes de alquiler y restringen cargos no reembolsables.',
+      fr: 'Contexte Californie (info générale) : Les règles locales plafonnent généralement le dépôt à 1 mois de loyer et encadrent les frais non remboursables.',
+    },
+    new_york: {
+      en: 'New York context (general info, verify locally): New York residential leases generally cap security deposits at 1 month of rent and require itemized returns within 14 days.',
+      es: 'Contexto de Nueva York (info general): En Nueva York el depósito residencial suele limitarse a 1 mes de alquiler con devolución detallada en 14 días.',
+      fr: 'Contexte New York (info générale) : Le dépôt de garantie est généralement plafonné à 1 mois de loyer avec restitution détaillée sous 14 jours.',
+    },
+    texas: {
+      en: 'Texas context (general info, verify locally): While deposit amounts vary, Texas rules generally require an itemized return or refund within 30 days after move-out.',
+      es: 'Contexto de Texas (info general): Las reglas en Texas suelen exigir la devolución o desglose del depósito en un plazo de 30 días tras la salida.',
+      fr: 'Contexte Texas (info générale) : Les règles locales prévoient généralement la restitution ou le décompte du dépôt sous 30 jours.',
+    },
+    ontario: {
+      en: 'Ontario context (general info, verify locally): Ontario residential tenancy rules generally only permit a rent deposit (up to 1 month) applied to the last month, not damage or non-refundable deposits.',
+      es: 'Contexto de Ontario (info general): En Ontario normalmente solo se permite un depósito equivalente al último mes de alquiler, no depósitos por daños ni cargos no reembolsables.',
+      fr: 'Contexte Ontario (info générale) : Les règles en Ontario n’autorisent généralement qu’un dépôt équivalant au dernier mois de loyer, et non un dépôt de dommages.',
+    },
+    uk: {
+      en: 'UK context (general info, verify locally): Under UK tenancy deposit rules, most deposits are capped at 5 weeks of rent and must be protected in an approved deposit scheme.',
+      es: 'Contexto del Reino Unido (info general): Las normas suelen limitar el depósito a 5 semanas de alquiler y exigir su protección en un esquema oficial.',
+      fr: 'Contexte Royaume-Uni (info générale) : Le dépôt est généralement plafonné à 5 semaines de loyer et doit être protégé dans un dispositif agréé.',
+    },
+  };
+
+  // 2. Non-refundable deposit / high deposit ratio (region-aware!)
+  const depositThreshold = regionDepositRatioCap[facts.region] ?? 1.5;
   if (
     facts.hasNonRefundableFeeOrDeposit ||
-    (facts.depositToRentRatio !== null && facts.depositToRentRatio > 1.5)
+    (facts.depositToRentRatio !== null && facts.depositToRentRatio > depositThreshold)
   ) {
     const clause = getClause(facts, 'security_deposit');
     const copy = {
@@ -307,31 +382,28 @@ export function analyzeFactsLocally(
         title: facts.hasNonRefundableFeeOrDeposit
           ? 'Non-refundable security deposit or automatic move-out fee'
           : 'High upfront security deposit',
-        plainLanguage: `The deposit is ${facts.securityDepositUsd ? `$${facts.securityDepositUsd.toLocaleString()}` : 'listed as elevated'}${facts.depositToRentRatio ? ` (${facts.depositToRentRatio}x monthly rent)` : ''}${facts.hasNonRefundableFeeOrDeposit ? ' and includes a non-refundable portion you will not get back even if you leave the unit spotless.' : '.'}`,
-        typicalComparison:
-          'General note: Many regions limit security deposits to 1–2 months of rent and restrict non-refundable deposit deductions.',
+        plainLanguage: `The deposit is ${facts.securityDepositUsd ? `${cur}${facts.securityDepositUsd.toLocaleString()}` : 'listed as elevated'}${facts.depositToRentRatio ? ` (${facts.depositToRentRatio}x monthly rent)` : ''}${facts.hasNonRefundableFeeOrDeposit ? ' and includes a non-refundable portion you will not get back even if you leave the unit spotless.' : '.'}`,
+        typicalComparison: regionDepositNote[facts.region][lang],
         question:
-          'Could you clarify why part of the deposit is non-refundable, and confirm in writing the itemized return timeline at move-out?',
+          'Could you clarify why the deposit is set at this amount or includes a non-refundable portion, and confirm in writing the itemized return timeline at move-out?',
       },
       es: {
         title: facts.hasNonRefundableFeeOrDeposit
           ? 'Depósito no reembolsable o cobro automático de salida'
           : 'Depósito de seguridad muy alto',
-        plainLanguage: `El depósito es de ${facts.securityDepositUsd ? `$${facts.securityDepositUsd.toLocaleString()}` : 'un monto alto'}${facts.depositToRentRatio ? ` (${facts.depositToRentRatio}x el alquiler)` : ''}${facts.hasNonRefundableFeeOrDeposit ? ' e incluye una parte no reembolsable aunque entregues el lugar impecable.' : '.'}`,
-        typicalComparison:
-          'Nota general: Muchas jurisdicciones limitan el depósito a 1–2 meses de alquiler y regulan los cargos no reembolsables.',
+        plainLanguage: `El depósito es de ${facts.securityDepositUsd ? `${cur}${facts.securityDepositUsd.toLocaleString()}` : 'un monto alto'}${facts.depositToRentRatio ? ` (${facts.depositToRentRatio}x el alquiler)` : ''}${facts.hasNonRefundableFeeOrDeposit ? ' e incluye una parte no reembolsable aunque entregues el lugar impecable.' : '.'}`,
+        typicalComparison: regionDepositNote[facts.region][lang],
         question:
-          '¿Podría explicar por qué una parte del depósito no es reembolsable y confirmar por escrito el plazo de devolución detallada?',
+          '¿Podría aclarar el monto del depósito o la parte no reembolsable y confirmar por escrito el plazo de devolución detallada?',
       },
       fr: {
         title: facts.hasNonRefundableFeeOrDeposit
           ? 'Dépôt non remboursable ou frais automatiques de sortie'
           : 'Dépôt de garantie particulièrement élevé',
-        plainLanguage: `Le dépôt s’élève à ${facts.securityDepositUsd ? `$${facts.securityDepositUsd.toLocaleString()}` : 'un montant élevé'}${facts.depositToRentRatio ? ` (${facts.depositToRentRatio}x le loyer)` : ''}${facts.hasNonRefundableFeeOrDeposit ? ' et inclut une partie non remboursable même si le logement est rendu impeccable.' : '.'}`,
-        typicalComparison:
-          'Note générale : De nombreuses régions plafonnent le dépôt à 1–2 mois de loyer et encadrent les frais non remboursables.',
+        plainLanguage: `Le dépôt s’élève à ${facts.securityDepositUsd ? `${cur}${facts.securityDepositUsd.toLocaleString()}` : 'un montant élevé'}${facts.depositToRentRatio ? ` (${facts.depositToRentRatio}x le loyer)` : ''}${facts.hasNonRefundableFeeOrDeposit ? ' et inclut une partie non remboursable même si le logement est rendu impeccable.' : '.'}`,
+        typicalComparison: regionDepositNote[facts.region][lang],
         question:
-          'Pouvez-vous préciser pourquoi une partie du dépôt est non remboursable et confirmer par écrit le délai de restitution détaillé ?',
+          'Pouvez-vous préciser le montant du dépôt ou sa partie non remboursable et confirmer par écrit le délai de restitution détaillé ?',
       },
     }[lang];
 
@@ -590,6 +662,150 @@ export function analyzeFactsLocally(
     });
   }
 
+  // 8. Slow security deposit return (>30 days)
+  const depositClause = facts.anonymizedClauses.find((c) => c.category === 'security_deposit');
+  const depositReturnMatch = depositClause?.redactedExcerpt.match(
+    /(?:return(?:ed)?|refund(?:ed)?)[^.]{0,50}?(?:within\s+)?(\d{2,3})\s*days/i
+  );
+  const depositReturnDays = depositReturnMatch ? Number(depositReturnMatch[1]) : null;
+  if (depositClause && depositReturnDays !== null && depositReturnDays > 30) {
+    const copy = {
+      en: {
+        title: `Slow security deposit return timeline (${depositReturnDays} days)`,
+        plainLanguage: `This lease gives the landlord up to ${depositReturnDays} days after move-out to return your deposit, which can tie up funds you need for your next place.`,
+        typicalComparison:
+          'General note: Many states and cities require deposit returns with an itemized list within 14 to 30 days.',
+        question:
+          'Could we align the deposit return timeline to within 21–30 days of move-out with an itemized receipt?',
+      },
+      es: {
+        title: `Plazo largo para devolver el depósito (${depositReturnDays} días)`,
+        plainLanguage: `Este contrato da al propietario hasta ${depositReturnDays} días después de la salida para devolver tu depósito.`,
+        typicalComparison:
+          'Nota general: Muchas jurisdicciones exigen devolver el depósito con desglose en 14 a 30 días.',
+        question:
+          '¿Podríamos ajustar el plazo de devolución del depósito a 21–30 días con un estado detallado?',
+      },
+      fr: {
+        title: `Délai long de restitution du dépôt (${depositReturnDays} jours)`,
+        plainLanguage: `Ce bail laisse au propriétaire jusqu’à ${depositReturnDays} jours après le départ pour restituer votre dépôt.`,
+        typicalComparison:
+          'Note générale : De nombreuses régions prévoient une restitution détaillée sous 14 à 30 jours.',
+        question:
+          'Pouvons-nous ramener le délai de restitution du dépôt à 21–30 jours avec un décompte détaillé ?',
+      },
+    }[lang];
+
+    flags.push({
+      id: 'flag_deposit_return_window',
+      severity: 'clarify',
+      category: 'Deposit Return Timeline',
+      title: copy.title,
+      plainLanguage: copy.plainLanguage,
+      quotedClause: depositClause.redactedExcerpt,
+      sectionRef: depositClause.sectionRef,
+      typicalComparison: copy.typicalComparison,
+      questionForLandlord: copy.question,
+    });
+  }
+
+  // 9. Mandatory arbitration or jury-trial waiver
+  const arbClause = facts.anonymizedClauses.find((c) => c.category === 'arbitration_waiver');
+  if (arbClause) {
+    const copy = {
+      en: {
+        title: 'Mandatory arbitration or court-rights waiver',
+        plainLanguage:
+          'This clause limits how disputes can be resolved by requiring private arbitration or waiving a jury trial.',
+        typicalComparison:
+          'General note: Some regions restrict blanket waivers of tenant court rights in residential leases.',
+        question:
+          'Can we keep small-claims court available for routine deposit or repair disputes?',
+      },
+      es: {
+        title: 'Arbitraje obligatorio o renuncia a juicio',
+        plainLanguage:
+          'Esta cláusula limita cómo resolver disputas al exigir arbitraje privado o renunciar a un juicio con jurado.',
+        typicalComparison:
+          'Nota general: Algunas regiones restringen estas renuncias en contratos residenciales.',
+        question:
+          '¿Podemos mantener disponible el tribunal de reclamos menores para disputas sobre depósito o reparaciones?',
+      },
+      fr: {
+        title: 'Arbitrage obligatoire ou renonciation judiciaire',
+        plainLanguage:
+          'Cette clause limite les recours en imposant un arbitrage privé ou une renonciation au procès devant jury.',
+        typicalComparison:
+          'Note générale : Certaines juridictions encadrent strictement ces clauses dans les baux résidentiels.',
+        question:
+          'Pouvons-nous conserver l’accès au tribunal des petites créances pour les litiges courants ?',
+      },
+    }[lang];
+
+    flags.push({
+      id: 'flag_arbitration',
+      severity: 'clarify',
+      category: 'Dispute Resolution',
+      title: copy.title,
+      plainLanguage: copy.plainLanguage,
+      quotedClause: arbClause.redactedExcerpt,
+      sectionRef: arbClause.sectionRef,
+      typicalComparison: copy.typicalComparison,
+      questionForLandlord: copy.question,
+    });
+  }
+
+  // 10. One-sided attorney-fee shifting
+  const feeClause = facts.anonymizedClauses.find((c) => c.category === 'attorney_fees');
+  if (
+    feeClause &&
+    /tenant[^.]{0,60}(?:pay|responsible|reimburse)[^.]{0,50}(?:landlord'?s?|all)\s+(?:attorney'?s?|legal)\s+fees/i.test(
+      feeClause.redactedExcerpt
+    )
+  ) {
+    const copy = {
+      en: {
+        title: 'One-sided attorney fee clause',
+        plainLanguage:
+          'This clause says you must pay the landlord’s legal fees in a dispute, even without a mutual rule if you prevail.',
+        typicalComparison:
+          'General note: More balanced leases either omit fee shifting or make attorney-fee recovery mutual for the prevailing party.',
+        question:
+          'Would you be open to making the attorney-fee clause mutual for whichever party prevails?',
+      },
+      es: {
+        title: 'Cláusula unilateral de honorarios legales',
+        plainLanguage:
+          'Esta cláusula exige que pagues los honorarios legales del propietario sin reciprocidad si tú tienes la razón.',
+        typicalComparison:
+          'Nota general: Los contratos más equilibrados establecen que esta cláusula sea mutua o la omiten.',
+        question:
+          '¿Podríamos hacer que la cláusula de honorarios legales sea mutua para la parte que resulte favorecida?',
+      },
+      fr: {
+        title: 'Clause unilatérale de frais d’avocat',
+        plainLanguage:
+          'Cette clause met les frais juridiques du propriétaire à votre charge sans réciprocité si vous obtenez gain de cause.',
+        typicalComparison:
+          'Note générale : Les baux plus équilibrés prévoient la réciprocité ou suppriment cette clause.',
+        question:
+          'Pouvons-nous rendre cette clause de frais juridiques réciproque ?',
+      },
+    }[lang];
+
+    flags.push({
+      id: 'flag_attorney_fees',
+      severity: 'clarify',
+      category: 'Legal Fees',
+      title: copy.title,
+      plainLanguage: copy.plainLanguage,
+      quotedClause: feeClause.redactedExcerpt,
+      sectionRef: feeClause.sectionRef,
+      typicalComparison: copy.typicalComparison,
+      questionForLandlord: copy.question,
+    });
+  }
+
   const highCount = flags.filter((f) => f.severity === 'high').length;
   const clarifyCount = flags.filter((f) => f.severity === 'clarify').length;
 
@@ -620,6 +836,7 @@ export function analyzeFactsLocally(
  * or tenant-rights clinic. Contains zero raw personal data.
  */
 export function buildChecklistText(report: AnalysisReport): string {
+  const cur = report.facts.currencySymbol || '$';
   const lines: string[] = [
     'PRIVLENS — ANONYMIZED LEASE CHECKLIST',
     '====================================================',
@@ -629,8 +846,8 @@ export function buildChecklistText(report: AnalysisReport): string {
     '',
     'KEY ANONYMIZED LEASE TERMS',
     '--------------------------',
-    `Monthly Rent: ${report.facts.monthlyRentUsd ? `$${report.facts.monthlyRentUsd.toLocaleString()}` : 'Not clearly stated'}`,
-    `Security Deposit: ${report.facts.securityDepositUsd ? `$${report.facts.securityDepositUsd.toLocaleString()}` : 'Not clearly stated'}`,
+    `Monthly Rent: ${report.facts.monthlyRentUsd ? `${cur}${report.facts.monthlyRentUsd.toLocaleString()}` : 'Not clearly stated'}`,
+    `Security Deposit: ${report.facts.securityDepositUsd ? `${cur}${report.facts.securityDepositUsd.toLocaleString()}` : 'Not clearly stated'}`,
     `Lease Term: ${report.facts.leaseTermMonths ? `${report.facts.leaseTermMonths} months` : 'Not clearly stated'}`,
     `Notice Period: ${report.facts.noticePeriodDays ? `${report.facts.noticePeriodDays} days` : 'Not clearly stated'}`,
     `Late Fee: ${report.facts.lateFeeDescription ?? 'Not clearly stated'}`,

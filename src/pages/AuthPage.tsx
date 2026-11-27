@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { motion } from 'motion/react';
 import {
+  sendPasswordReset,
   signInWithEmail,
   signInWithGoogleAccount,
   signUpWithEmail,
@@ -42,6 +43,7 @@ export function AuthPage({ mode, onSwitchMode, onAuthSuccess }: AuthPageProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
 
   const isFormReady =
@@ -52,6 +54,7 @@ export function AuthPage({ mode, onSwitchMode, onAuthSuccess }: AuthPageProps) {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setNotice('');
     setLoading(true);
     try {
       const user =
@@ -66,8 +69,23 @@ export function AuthPage({ mode, onSwitchMode, onAuthSuccess }: AuthPageProps) {
     }
   };
 
+  const handleForgotPassword = async () => {
+    setError('');
+    setNotice('');
+    setLoading(true);
+    try {
+      const message = await sendPasswordReset(email);
+      setNotice(message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to send reset email.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleGoogle = async () => {
     setError('');
+    setNotice('');
     setLoading(true);
     try {
       const user = await signInWithGoogleAccount();
@@ -161,9 +179,28 @@ export function AuthPage({ mode, onSwitchMode, onAuthSuccess }: AuthPageProps) {
             />
           </div>
 
+          {mode === 'login' && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleForgotPassword}
+                className="cursor-pointer text-xs font-semibold text-[#7A7A7A] hover:text-[#FF0083] transition-colors disabled:opacity-60"
+              >
+                Forgot password?
+              </button>
+            </div>
+          )}
+
           {error && (
             <p role="alert" className="text-xs font-semibold text-rose-600 pt-0.5">
               {error}
+            </p>
+          )}
+
+          {notice && (
+            <p role="status" className="text-xs font-semibold text-[#0B9E83] pt-0.5">
+              {notice}
             </p>
           )}
 
@@ -215,6 +252,7 @@ export function AuthPage({ mode, onSwitchMode, onAuthSuccess }: AuthPageProps) {
                 type="button"
                 onClick={() => {
                   setError('');
+                  setNotice('');
                   onSwitchMode('signup');
                 }}
                 className="cursor-pointer font-bold text-[#FF0083] hover:underline"
@@ -229,6 +267,7 @@ export function AuthPage({ mode, onSwitchMode, onAuthSuccess }: AuthPageProps) {
                 type="button"
                 onClick={() => {
                   setError('');
+                  setNotice('');
                   onSwitchMode('login');
                 }}
                 className="cursor-pointer font-bold text-[#FF0083] hover:underline"

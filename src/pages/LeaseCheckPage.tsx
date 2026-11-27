@@ -3,6 +3,7 @@ import { Check, LogOut, UserCheck } from 'lucide-react';
 import { LeaseWorkspace } from '../components/LeaseWorkspace';
 import { SAMPLE_LEASES } from '../data/sampleLeases';
 import type { AuthUser } from '../lib/authService';
+import type { AnalysisReport, LanguageCode, LeaseCheckFlag } from '../types/lease';
 import { ReactiveFloatObject } from '../components/ReactiveFloatObjects';
 
 interface LeaseCheckPageProps {
@@ -11,6 +12,8 @@ interface LeaseCheckPageProps {
   onSelectSampleId: (id: string | null) => void;
   onSignOut: () => void;
   onNavigate: (path: string) => void;
+  onDraftEmailFromFlags?: (flags: LeaseCheckFlag[], language: LanguageCode) => void;
+  onSaveToInsights?: (report: AnalysisReport) => Promise<void> | void;
 }
 
 export function LeaseCheckPage({
@@ -19,6 +22,8 @@ export function LeaseCheckPage({
   onSelectSampleId,
   onSignOut,
   onNavigate,
+  onDraftEmailFromFlags,
+  onSaveToInsights,
 }: LeaseCheckPageProps) {
   return (
     <div className="relative bg-[#F7F7F7] min-h-[calc(100vh-80px)] overflow-hidden">
@@ -109,6 +114,9 @@ export function LeaseCheckPage({
       <LeaseWorkspace
         selectedSampleId={selectedSampleId}
         onSelectSampleId={onSelectSampleId}
+        userId={user?.uid}
+        onDraftEmailFromFlags={onDraftEmailFromFlags}
+        onSaveToInsights={onSaveToInsights}
       />
     </div>
   );

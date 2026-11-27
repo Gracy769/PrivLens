@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, Copy, Download, Mail, Sparkles } from 'lucide-react';
+import { Check, Copy, Download, Mail, Sparkles, X } from 'lucide-react';
 import {
+  generateCombinedFlagsLetter,
   generateLandlordLetter,
   LETTER_SCENARIOS,
   type LetterScenarioId,
   type LetterTone,
 } from '../lib/renterTools';
-import type { LanguageCode } from '../types/lease';
+import type { LanguageCode, LeaseCheckFlag } from '../types/lease';
 import { ReactiveFloatObject } from '../components/ReactiveFloatObjects';
 
 const LANG_OPTIONS: Array<{ code: LanguageCode; label: string }> = [
@@ -15,14 +16,41 @@ const LANG_OPTIONS: Array<{ code: LanguageCode; label: string }> = [
   { code: 'fr', label: 'Français' },
 ];
 
-export function LandlordLettersPage() {
-  const [scenario, setScenario] = useState<LetterScenarioId>('late_fee');
-  const [language, setLanguage] = useState<LanguageCode>('en');
+type ActiveScenario = LetterScenarioId | 'detected_flags';
+
+interface LandlordLettersPageProps {
+  prefilledFlags?: LeaseCheckFlag[];
+  prefilledLanguage?: LanguageCode;
+  onClearPrefill?: () => void;
+}
+
+export function LandlordLettersPage({
+  prefilledFlags = [],
+  prefilledLanguage,
+  onClearPrefill,
+}: LandlordLettersPageProps) {
+  const hasPrefilledFlags = prefilledFlags.length > 0;
+  const [scenario, setScenario] = useState<ActiveScenario>(
+    hasPrefilledFlags ? 'detected_flags' : 'late_fee'
+  );
+  const [language, setLanguage] = useState<LanguageCode>(prefilledLanguage ?? 'en');
   const [tone, setTone] = useState<LetterTone>('warm');
   const [moveInDate, setMoveInDate] = useState('');
 
+  useEffect(() => {
+    if (prefilledFlags.length > 0) {
+      setScenario('detected_flags');
+      if (prefilledLanguage) {
+        setLanguage(prefilledLanguage);
+      }
+    } else if (scenario === 'detected_flags') {
+      setScenario('late_fee');
+    }
+  }, [prefilledFlags, prefilledLanguage, scenario]);
+
   const activeMeta = useMemo(
-    () => LETTER_SCENARIOS.find((s) => s.id === scenario) || LETTER_SCENARIOS[0],
+    () =>
+      LETTER_SCENARIOS.find((s) => s.id === scenario) || LETTER_SCENARIOS[0],
     [scenario]
   );
 
@@ -33,26 +61,52 @@ export function LandlordLettersPage() {
     setProposedValue(activeMeta.defaultProposedValue);
   }, [activeMeta]);
 
-  const letter = useMemo(
-    () =>
-      generateLandlordLetter({
-        scenario,
+  const letter = useMemo(() => {
+    if (scenario === 'detected_flags' && hasPrefilledFlags) {
+      return generateCombinedFlagsLetter({
+        flags: prefilledFlags,
         language,
         tone,
-        proposedValue,
         moveInDate,
-      }),
-    [scenario, language, tone, proposedValue, moveInDate]
-  );
+      });
+    }
+    return generateLandlordLetter({
+      scenario: scenario === 'detected_flags' ? 'late_fee' : scenario,
+      language,
+      tone,
+      proposedValue,
+      moveInDate,
+    });
+  }, [scenario, hasPrefilledFlags, prefilledFlags, language, tone, proposedValue, moveInDate]);
 
   const handleCopy = async () => {
     const full = `Subject: ${letter.subject}\n\n${letter.body}`;
+    let ok = false;
     try {
-      await navigator.clipboard.writeText(full);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(full);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = full;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // ignore clipboard restrictions
     }
   };
 
@@ -96,6 +150,44 @@ export function LandlordLettersPage() {
                 1. What clause are you asking about?
               </p>
               <div className="space-y-2">
+                {hasPrefilledFlags && (
+                  <div
+                    className={`w-full rounded-xl border p-3.5 text-left transition-all ${
+                      scenario === 'detected_flags'
+                        ? 'border-[#14D8B4] bg-[#F4FEFA]'
+                        : 'border-black/[0.08] bg-white hover:border-[#14D8B4]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setScenario('detected_flags')}
+                        className="flex-1 cursor-pointer text-left"
+                      >
+                        <span className="inline-block text-[10px] font-extrabold uppercase tracking-wider text-[#0B9E83]">
+                          From your lease check
+                        </span>
+                        <p className="mt-0.5 text-sm font-bold text-[#4A4A4A]">
+                          All Detected Lease Flags ({prefilledFlags.length})
+                        </p>
+                        <p className="mt-0.5 text-xs text-[#6E6E6E]">
+                          Combines every clause question from your latest report into one polite email.
+                        </p>
+                      </button>
+                      {onClearPrefill && (
+                        <button
+                          type="button"
+                          onClick={onClearPrefill}
+                          aria-label="Clear prefilled lease flags"
+                          className="cursor-pointer rounded p-1 text-[#8C8C8C] hover:text-[#FF0083]"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {LETTER_SCENARIOS.map((item) => {
                   const active = item.id === scenario;
                   return (
@@ -160,19 +252,21 @@ export function LandlordLettersPage() {
               </div>
             </div>
 
-            {/* Custom proposed term */}
-            <div className="space-y-1.5">
-              <label htmlFor="proposed-term" className="block text-xs font-bold text-[#4A4A4A]">
-                {activeMeta.valueLabel}
-              </label>
-              <input
-                id="proposed-term"
-                type="text"
-                value={proposedValue}
-                onChange={(e) => setProposedValue(e.target.value)}
-                className="w-full rounded-lg border border-black/[0.14] bg-white px-3.5 py-2.5 text-sm text-[#4A4A4A] focus:border-[#FF0083] focus:outline-none"
-              />
-            </div>
+            {/* Custom proposed term (shown for single-clause templates) */}
+            {scenario !== 'detected_flags' && (
+              <div className="space-y-1.5">
+                <label htmlFor="proposed-term" className="block text-xs font-bold text-[#4A4A4A]">
+                  {activeMeta.valueLabel}
+                </label>
+                <input
+                  id="proposed-term"
+                  type="text"
+                  value={proposedValue}
+                  onChange={(e) => setProposedValue(e.target.value)}
+                  className="w-full rounded-lg border border-black/[0.14] bg-white px-3.5 py-2.5 text-sm text-[#4A4A4A] focus:border-[#FF0083] focus:outline-none"
+                />
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <label htmlFor="move-in-date" className="block text-xs font-bold text-[#4A4A4A]">

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Download, Printer, RotateCcw, Shield } from 'lucide-react';
 import {
   calculateChecklistProgress,
@@ -6,6 +6,11 @@ import {
   INITIAL_MOVE_IN_ITEMS,
   type MoveInItem,
 } from '../lib/renterTools';
+import {
+  clearMoveInChecklistState,
+  loadMoveInChecklistState,
+  saveMoveInChecklistState,
+} from '../lib/storage';
 import { ReactiveFloatObject } from '../components/ReactiveFloatObjects';
 
 const ROOMS = [
@@ -18,9 +23,16 @@ const ROOMS = [
 ] as const;
 
 export function MoveInChecklistPage() {
-  const [items, setItems] = useState<MoveInItem[]>(INITIAL_MOVE_IN_ITEMS);
+  const [items, setItems] = useState<MoveInItem[]>(() => {
+    const saved = loadMoveInChecklistState();
+    return saved?.items?.length ? saved.items : INITIAL_MOVE_IN_ITEMS;
+  });
   const [activeRoom, setActiveRoom] = useState<(typeof ROOMS)[number]>('All Rooms');
-  const [unitLabel, setUnitLabel] = useState('');
+  const [unitLabel, setUnitLabel] = useState(() => loadMoveInChecklistState()?.unitLabel ?? '');
+
+  useEffect(() => {
+    saveMoveInChecklistState({ items, unitLabel });
+  }, [items, unitLabel]);
 
   const progress = useMemo(() => calculateChecklistProgress(items), [items]);
 
@@ -40,6 +52,7 @@ export function MoveInChecklistPage() {
   };
 
   const handleReset = () => {
+    clearMoveInChecklistState();
     setItems(INITIAL_MOVE_IN_ITEMS.map((i) => ({ ...i, checked: false, note: '' })));
     setUnitLabel('');
   };
@@ -219,7 +232,8 @@ export function MoveInChecklistPage() {
 
           <p className="flex items-center gap-2 text-xs text-[#7A7A7A] pt-2">
             <Shield className="h-3.5 w-3.5 text-[#14D8B4] shrink-0" />
-            Stays strictly in your browser memory — export or print before closing the tab.
+            Auto-saved locally on this device only (never uploaded). Use Reset all or sign out to
+            clear anytime.
           </p>
         </div>
       </div>

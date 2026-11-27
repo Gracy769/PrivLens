@@ -1,10 +1,13 @@
 import {
   createUserWithEmailAndPassword,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut as firebaseSignOut,
   updateProfile,
   type Auth,
@@ -12,6 +15,7 @@ import {
 } from 'firebase/auth';
 import { getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import { FIREBASE_CONFIG, isFirebaseConfigured } from './firebaseConfig';
+import { clearAllStoredData } from './storage';
 
 export interface AuthUser {
   uid: string;
@@ -24,7 +28,7 @@ const PREVIEW_USER_KEY = 'privlens_preview_user_v1';
 
 let cachedAuth: Auth | null = null;
 
-function getFirebaseAuthInstance(): Auth | null {
+export function getFirebaseAuthInstance(): Auth | null {
   if (!isFirebaseConfigured()) return null;
   try {
     const existing = getApps();
@@ -92,6 +96,8 @@ export function subscribeToAuthState(
 ): () => void {
   const auth = getFirebaseAuthInstance();
   if (auth) {
+    // Complete any pending mobile redirect sign-in cleanly
+    void getRedirectResult(auth).catch(() => null);
     return onAuthStateChanged(auth, (fbUser) => {
       callback(fbUser ? mapFirebaseUser(fbUser) : null);
     });
@@ -202,6 +208,25 @@ export async function signUpWithEmail(
   return previewUser;
 }
 
+export async function sendPasswordReset(email: string): Promise<string> {
+  const cleanEmail = email.trim();
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    throw new Error('Please enter your email address first.');
+  }
+
+  const auth = getFirebaseAuthInstance();
+  if (auth) {
+    try {
+      await sendPasswordResetEmail(auth, cleanEmail);
+      return `Password reset link sent to ${cleanEmail}. Check your inbox.`;
+    } catch (err) {
+      throw new Error(formatAuthError(err));
+    }
+  }
+
+  return `Password reset instructions will be sent once Firebase Auth is connected for ${cleanEmail}.`;
+}
+
 export async function signInWithGoogleAccount(): Promise<AuthUser> {
   const auth = getFirebaseAuthInstance();
   if (auth) {
@@ -211,6 +236,16 @@ export async function signInWithGoogleAccount(): Promise<AuthUser> {
       const cred = await signInWithPopup(auth, provider);
       return mapFirebaseUser(cred.user);
     } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/popup-blocked') {
+        const provider = new GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: 'select_account' });
+        await signInWithRedirect(auth, provider);
+        throw new Error('Redirecting to Google sign-in...');
+      }
       throw new Error(formatAuthError(err));
     }
   }
@@ -227,6 +262,7 @@ export async function signInWithGoogleAccount(): Promise<AuthUser> {
 }
 
 export async function signOutUser(): Promise<void> {
+  clearAllStoredData();
   const auth = getFirebaseAuthInstance();
   if (auth) {
     await firebaseSignOut(auth);

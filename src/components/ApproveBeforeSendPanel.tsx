@@ -28,6 +28,7 @@ interface ApproveBeforeSendPanelProps {
   stage1Source: InferenceOrigin;
   nanoEntityCount: number;
   regexEntityCount: number;
+  stage1ExternalRequests?: number;
   isOffline: boolean;
   firebaseConfigured: boolean;
   isAnalyzing: boolean;
@@ -57,6 +58,7 @@ export function ApproveBeforeSendPanel({
   stage1Source,
   nanoEntityCount,
   regexEntityCount,
+  stage1ExternalRequests = 0,
   isOffline,
   firebaseConfigured,
   isAnalyzing,
@@ -393,7 +395,8 @@ export function ApproveBeforeSendPanel({
                   <p className="font-bold">Zero-Leak Audit Passed</p>
                   <p className="mt-0.5 text-[#2E7D6F]">
                     Verified 0 SSNs, emails, phone numbers, or active redacted values in the
-                    outbound JSON below.
+                    outbound JSON ({stage1ExternalRequests} external network{' '}
+                    {stage1ExternalRequests === 1 ? 'call' : 'calls'} during Stage 1).
                   </p>
                 </div>
               </div>

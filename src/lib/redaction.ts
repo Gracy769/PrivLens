@@ -4,6 +4,7 @@ import type {
   RedactionSource,
   RedactionSpan,
 } from '../types/lease';
+import { filterFalsePositiveNanoEntities } from './nanoEngine';
 
 interface CandidateSpan {
   start: number;
@@ -29,30 +30,55 @@ const REGEX_PATTERNS: Array<{ category: PiiCategory; regex: RegExp; group?: numb
     category: 'EMAIL',
     regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
   },
-  // Account / Routing / Driver's License numbers
+  // Account / Routing / Driver's License numbers (supports "Account for rent: 0001234567" and "Acct #9920148832")
   {
     category: 'ACCOUNT',
     regex:
-      /\b(?:Acct|Account|Routing|IBAN|DL|Driver'?s?\s*License|ID)\s*(?:No\.?|Number|#|:)?\s*[:#]?\s*([A-Z0-9-]{6,20})\b/gi,
+      /\b(?:Acct|Account|Routing|IBAN|DL|Driver'?s?\s*License|ID)(?:[ \t]+(?:for[ \t]+[A-Za-z]+|No\.?|Number))?[ \t]*[:#]?[ \t]*([A-Z0-9-]{6,20})\b/gi,
     group: 1,
   },
-  // Phone numbers (US/CA/International common formats)
+  // Date of Birth (DOB)
+  {
+    category: 'CUSTOM',
+    regex:
+      /\b(?:DOB|Date[ \t]+of[ \t]+Birth)[ \t]*[:#]?[ \t]*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|[A-Z][a-z]{2,8}[ \t]+\d{1,2},?[ \t]+\d{4})\b/gi,
+    group: 1,
+  },
+  // UK National Insurance Number (e.g. AB 12 34 56 C or official test QQ 12 34 56 C)
+  {
+    category: 'SSN',
+    regex: /\b[A-Z]{2}[ \t]?\d{2}[ \t]?\d{2}[ \t]?\d{2}[ \t]?[A-D]\b/g,
+  },
+  // Phone numbers (US/CA + International +44/+33/+49 formats)
   {
     category: 'PHONE',
     regex:
-      /(?:\+?1[\s.-]?)?(?:\(\d{3}\)|\b\d{3})[\s.-]\d{3}[\s.-]\d{4}\b/g,
+      /(?:\+?1[\s.-]?)?(?:\(\d{3}\)|\b\d{3})[\s.-]\d{3}[\s.-]\d{4}\b|\+\d{1,3}[\s.-]?(?:\(0\)[\s.-]?)?\d{2,5}[\s.-]\d{3,6}(?:[\s.-]\d{2,5}){0,2}\b/g,
   },
-  // Street addresses with optional unit/apt and city/state/zip (single-line safe)
+  // Street addresses with optional unit/apt and city/state/zip (US, CA, UK suffixes, single-line safe)
   {
     category: 'ADDRESS',
     regex:
-      /\b\d{1,6}[ \t]+[A-Za-z0-9.'-]+(?:[ \t]+[A-Za-z0-9.'-]+){0,3}[ \t]+(?:Avenue|Ave\.?|Street|St\.?|Road|Rd\.?|Boulevard|Blvd\.?|Terrace|Ter\.?|Lane|Ln\.?|Drive|Dr\.?|Court|Ct\.?|Way|Place|Pl\.?|Parkway|Pkwy\.?)(?:[, \t]+(?:Apt\.?|Unit|Suite|Ste\.?|#)[ \t]*[A-Za-z0-9-]+)?(?:,[ \t]*[A-Za-z. ]+,[ \t]*[A-Z]{2}(?:[ \t]+\d{5}(?:-\d{4})?)?)?/gi,
+      /\b\d{1,6}[ \t]+[A-Za-z0-9.'-]+(?:[ \t]+[A-Za-z0-9.'-]+){0,3}[ \t]+(?:Avenue|Ave\.?|Street|St\.?|Road|Rd\.?|Boulevard|Blvd\.?|Terrace|Ter\.?|Lane|Ln\.?|Drive|Dr\.?|Court|Ct\.?|Way|Place|Pl\.?|Parkway|Pkwy\.?|Crescent|Cres\.?|Close|Mews|Square|Sq\.?|Circle|Cir\.?|Trail|Trl\.?|Highway|Hwy\.?|Gardens|Row)(?:[, \t]+(?:Apt\.?|Unit|Flat|Suite|Ste\.?|#)[ \t]*[A-Za-z0-9-]+)?(?:,[ \t]*[A-Za-z. ]+(?:,[ \t]*[A-Z]{2}(?:[ \t]+\d{5}(?:-\d{4})?)?)?)?/gi,
+  },
+  // P.O. Box mailing addresses
+  {
+    category: 'ADDRESS',
+    regex:
+      /\bP\.?[ \t]*O\.?[ \t]*Box[ \t]+\d{1,7}(?:,[ \t]*[A-Za-z. ]+,[ \t]*[A-Z]{2}(?:[ \t]+\d{5}(?:-\d{4})?)?)?/gi,
   },
   // Standalone ZIP / Postal codes near state abbreviations or labeled
   {
     category: 'ZIP',
     regex:
       /\b(?:[A-Z]{2}[ \t]+|ZIP(?:[ \t]+Code)?[ \t]*[:#]?[ \t]*)(\d{5}(?:-\d{4})?|[A-Z]\d[A-Z] ?\d[A-Z]\d)\b/g,
+    group: 1,
+  },
+  // Preamble party names: e.g. between Jordan A. Rivera ("Tenant") and Maple Court Holdings LLC ("Landlord")
+  {
+    category: 'NAME',
+    regex:
+      /\b(?:between|and)[ \t]+([A-Z][A-Za-z.'-]+(?:[ \t]+[A-Z][A-Za-z0-9&.'-]+){1,4})[ \t]*\(["']?(?:Tenant|Lessee|Landlord|Lessor|Owner|Resident)["']?\)/g,
     group: 1,
   },
   // Labeled personal names (strictly single-line via [ \t]+)
@@ -92,6 +118,8 @@ function collectRegexCandidates(text: string): CandidateSpan[] {
 
       const trimmed = value.trim();
       if (!trimmed) continue;
+      // Avoid matching words like "Account Holder" or "ID Verification" as account numbers
+      if (rule.category === 'ACCOUNT' && !/\d/.test(trimmed)) continue;
       const leadTrim = value.indexOf(trimmed);
       const finalStart = start + Math.max(0, leadTrim);
       const finalEnd = finalStart + trimmed.length;
@@ -130,24 +158,35 @@ export function buildTwoLayerRedactions(
 ): RedactionSpan[] {
   const allCandidates: CandidateSpan[] = [];
 
-  // Layer 1: Locate Nano-detected strings in rawText
-  for (const item of nanoCandidates) {
+  // Layer 1: Filter Nano false positives, then locate verified entities in rawText
+  const verifiedNano = filterFalsePositiveNanoEntities(nanoCandidates, rawText);
+  const lowerRaw = rawText.toLowerCase();
+  const isWordChar = (ch: string | undefined) => Boolean(ch && /[A-Za-z0-9_]/.test(ch));
+
+  for (const item of verifiedNano) {
     const needle = item.text.trim();
     if (needle.length < 2) continue;
     let searchFrom = 0;
-    const lowerRaw = rawText.toLowerCase();
     const lowerNeedle = needle.toLowerCase();
+    const requireWordBoundary = needle.length <= 5 && /^[A-Za-z]+$/.test(needle);
+
     while (searchFrom < rawText.length) {
       const idx = lowerRaw.indexOf(lowerNeedle, searchFrom);
       if (idx === -1) break;
-      allCandidates.push({
-        start: idx,
-        end: idx + needle.length,
-        original: rawText.slice(idx, idx + needle.length),
-        category: item.category,
-        source: 'nano',
-      });
-      searchFrom = idx + needle.length;
+      const endIdx = idx + needle.length;
+      if (
+        !requireWordBoundary ||
+        (!isWordChar(rawText[idx - 1]) && !isWordChar(rawText[endIdx]))
+      ) {
+        allCandidates.push({
+          start: idx,
+          end: endIdx,
+          original: rawText.slice(idx, endIdx),
+          category: item.category,
+          source: 'nano',
+        });
+      }
+      searchFrom = endIdx;
     }
   }
 
@@ -309,9 +348,31 @@ export function applyRedactions(
   return result;
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const SURNAME_STOPWORDS = new Set([
+  'llc',
+  'inc',
+  'ltd',
+  'corp',
+  'group',
+  'realty',
+  'living',
+  'properties',
+  'holdings',
+  'residential',
+  'management',
+  'apartments',
+  'homes',
+  'trust',
+]);
+
 /**
  * Verifies that the exact outbound JSON payload contains zero raw PII patterns
- * and zero active redacted values before allowing a cloud API request.
+ * and zero active redacted values (including short names & standalone surnames)
+ * before allowing a cloud API request.
  */
 export function auditPayloadForLeaks(
   payloadJson: string,
@@ -324,20 +385,65 @@ export function auditPayloadForLeaks(
   for (const span of spans) {
     if (!span.active) continue;
     const orig = span.original.trim();
-    if (orig.length >= 4 && lowerPayload.includes(orig.toLowerCase())) {
-      leaks.push(`Redacted ${span.category} value appeared in payload`);
+    if (orig.length >= 4) {
+      if (lowerPayload.includes(orig.toLowerCase())) {
+        leaks.push(`Redacted ${span.category} value appeared in payload`);
+      }
+    } else if (orig.length === 3 && /^[A-Za-z]{3}$/.test(orig)) {
+      const wb = new RegExp(`\\b${escapeRegex(orig)}\\b`, 'i');
+      if (wb.test(payloadJson)) {
+        leaks.push(`Redacted ${span.category} value appeared in payload`);
+      }
+    }
+
+    // Secondary surname leak check: if "Priya Patel" is redacted, catch standalone "Patel"
+    if (span.category === 'NAME') {
+      const words = orig.split(/\s+/).filter((w) => /^[A-Za-z'-]{4,}$/.test(w));
+      if (words.length >= 2) {
+        const surname = words[words.length - 1];
+        if (!SURNAME_STOPWORDS.has(surname.toLowerCase())) {
+          const surnameRegex = new RegExp(`\\b${escapeRegex(surname)}\\b`, 'i');
+          if (surnameRegex.test(payloadJson)) {
+            leaks.push(`Redacted NAME surname appeared in payload`);
+          }
+        }
+      }
     }
   }
 
   // Deterministic pattern check on outbound JSON
-  if (/\b\d{3}[-\s]\d{2}[-\s]\d{4}\b/.test(payloadJson)) {
-    leaks.push('SSN pattern detected in outbound payload');
+  if (
+    /\b\d{3}[-\s]\d{2}[-\s]\d{4}\b/.test(payloadJson) ||
+    /\b[A-Z]{2}[ \t]?\d{2}[ \t]?\d{2}[ \t]?\d{2}[ \t]?[A-D]\b/.test(payloadJson)
+  ) {
+    leaks.push('SSN or national ID pattern detected in outbound payload');
   }
   if (/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/.test(payloadJson)) {
     leaks.push('Email address detected in outbound payload');
   }
-  if (/(?:\+?1[\s.-]?)?(?:\(\d{3}\)|\b\d{3})[\s.-]\d{3}[\s.-]\d{4}\b/.test(payloadJson)) {
+  if (
+    /(?:\+?1[\s.-]?)?(?:\(\d{3}\)|\b\d{3})[\s.-]\d{3}[\s.-]\d{4}\b|\+\d{1,3}[\s.-]?(?:\(0\)[\s.-]?)?\d{2,5}[\s.-]\d{3,6}(?:[\s.-]\d{2,5}){0,2}\b/.test(
+      payloadJson
+    )
+  ) {
     leaks.push('Phone number detected in outbound payload');
+  }
+  if (
+    /\b(?:Acct|Account|Routing|IBAN|DL|Driver'?s?\s*License)(?:[ \t]+(?:for[ \t]+[A-Za-z]+|No\.?|Number))?[ \t]*[:#]?[ \t]*(?=[A-Z0-9-]*\d)[A-Z0-9-]{6,20}\b/i.test(
+      payloadJson
+    )
+  ) {
+    leaks.push('Account or license number detected in outbound payload');
+  }
+  if (/\b(?:DOB|Date[ \t]+of[ \t]+Birth)[ \t]*[:#]?[ \t]*\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/i.test(payloadJson)) {
+    leaks.push('Date of birth detected in outbound payload');
+  }
+  if (
+    /\b\d{1,6}[ \t]+[A-Za-z0-9.'-]+(?:[ \t]+[A-Za-z0-9.'-]+){0,3}[ \t]+(?:Avenue|Ave\.?|Street|St\.?|Road|Rd\.?|Boulevard|Blvd\.?|Terrace|Ter\.?|Lane|Ln\.?|Drive|Dr\.?|Court|Ct\.?|Way|Place|Pl\.?|Parkway|Pkwy\.?|Crescent|Close|Mews)\b/i.test(
+      payloadJson
+    )
+  ) {
+    leaks.push('Street address detected in outbound payload');
   }
 
   const uniqueLeaks = Array.from(new Set(leaks));

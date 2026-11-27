@@ -41,6 +41,7 @@ export interface AnonymizedLeaseFacts {
   documentType: 'residential_rental_lease';
   region: RegionCode;
   language: LanguageCode;
+  currencySymbol?: string;
   monthlyRentUsd: number | null;
   securityDepositUsd: number | null;
   depositToRentRatio: number | null;
