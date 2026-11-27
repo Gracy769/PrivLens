@@ -50,6 +50,8 @@ const REPORT_UI: Record<
     ttsQuestionPrefix: string;
     highAttention: string;
     worthClarifying: string;
+    standardNote: string;
+    readFullReview: string;
   }
 > = {
   en: {
@@ -76,6 +78,8 @@ const REPORT_UI: Record<
     ttsQuestionPrefix: 'Suggested question to ask your landlord: ',
     highAttention: 'High attention',
     worthClarifying: 'Worth clarifying',
+    standardNote: 'Standard note',
+    readFullReview: 'Read full review',
   },
   es: {
     stepTag: 'Paso 3 de 3 · Puntos para revisar',
@@ -101,6 +105,8 @@ const REPORT_UI: Record<
     ttsQuestionPrefix: 'Pregunta sugerida para tu propietario: ',
     highAttention: 'Alta atención',
     worthClarifying: 'Para aclarar',
+    standardNote: 'Nota estándar',
+    readFullReview: 'Leer resumen completo',
   },
   fr: {
     stepTag: 'Étape 3 sur 3 · Points à vérifier',
@@ -126,6 +132,8 @@ const REPORT_UI: Record<
     ttsQuestionPrefix: 'Question suggérée pour votre propriétaire : ',
     highAttention: 'Priorité élevée',
     worthClarifying: 'À clarifier',
+    standardNote: 'Note standard',
+    readFullReview: 'Lire tout le résumé',
   },
 };
 
@@ -167,6 +175,16 @@ export function AnalysisReportPanel({
 
   const highCount = report.flags.filter((f) => f.severity === 'high').length;
   const clarifyCount = report.flags.filter((f) => f.severity === 'clarify').length;
+  const standardCount = report.flags.filter((f) => f.severity === 'standard').length;
+
+  const fullReviewScript = useMemo(() => {
+    if (report.flags.length === 0) return report.summary;
+    const itemNotes = report.flags
+      .slice(0, 6)
+      .map((f, idx) => `${idx + 1}. ${f.title}. ${f.plainLanguage}`)
+      .join(' ');
+    return `${report.summary} ${itemNotes}`;
+  }, [report.flags, report.summary]);
 
   const ui = REPORT_UI[report.facts.language] ?? REPORT_UI.en;
   const cur = report.facts.currencySymbol || '$';
@@ -405,6 +423,9 @@ export function AnalysisReportPanel({
             { id: 'all' as const, label: `${ui.allTab} (${report.flags.length})` },
             { id: 'high' as const, label: `${ui.highTab} (${highCount})` },
             { id: 'clarify' as const, label: `${ui.clarifyTab} (${clarifyCount})` },
+            ...(standardCount > 0
+              ? [{ id: 'standard' as const, label: `${ui.standardNote} (${standardCount})` }]
+              : []),
           ].map((tab) => (
             <button
               key={tab.id}
@@ -423,8 +444,33 @@ export function AnalysisReportPanel({
           ))}
         </div>
 
-        {/* Audio pace toggle (great for elderly / low-literacy accessibility) */}
-        <div className="flex items-center gap-2.5 text-xs">
+        {/* Full-review audio + pace toggle (great for elderly / low-literacy accessibility) */}
+        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+          {report.flags.length > 0 && (
+            <button
+              type="button"
+              onClick={() => handleReadClause('full_review', fullReviewScript)}
+              data-testid="read-full-review-btn"
+              className={`inline-flex items-center gap-1.5 cursor-pointer rounded-md px-3 py-1.5 font-bold transition-colors whitespace-nowrap shrink-0 ${
+                playingFlagId === 'full_review'
+                  ? 'bg-[#FF0083] text-white'
+                  : 'border border-black/[0.12] bg-white text-[#4A4A4A] hover:border-[#FF0083] hover:text-[#FF0083]'
+              }`}
+            >
+              {playingFlagId === 'full_review' ? (
+                <>
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  {ui.stopAudio}
+                </>
+              ) : (
+                <>
+                  <Volume2 className="h-3.5 w-3.5" />
+                  {ui.readFullReview}
+                </>
+              )}
+            </button>
+          )}
+
           <span className="font-semibold text-[#636363]">{ui.audioSpeed}</span>
           <div className="inline-flex items-center gap-1 rounded-lg bg-[#F4F4F4] p-1">
             <button
@@ -494,6 +540,11 @@ export function AnalysisReportPanel({
                         <span className="inline-flex items-center gap-1 text-[#D1006B]">
                           <AlertTriangle className="h-3.5 w-3.5" />
                           {ui.highAttention}
+                        </span>
+                      ) : flag.severity === 'standard' ? (
+                        <span className="inline-flex items-center gap-1 text-[#0B9E83]">
+                          <Info className="h-3.5 w-3.5" />
+                          {ui.standardNote}
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-amber-700">

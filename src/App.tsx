@@ -47,6 +47,26 @@ const VALID_ROUTES = [
 
 type AppRoute = (typeof VALID_ROUTES)[number];
 
+const ROUTE_TITLES: Record<AppRoute, string> = {
+  '/': 'PrivLens — Privacy-First Hybrid AI Lease Interpreter',
+  '/lease-check': 'Lease Check — PrivLens',
+  '/insights': 'Renter Insights Vault — PrivLens',
+  '/privacy-firewall': 'Privacy Firewall — PrivLens',
+  '/landlord-letters': 'Landlord Letter Builder — PrivLens',
+  '/move-in-checklist': 'Day-1 Move-In Checklist — PrivLens',
+  '/login': 'Log In — PrivLens',
+  '/signup': 'Create Account — PrivLens',
+};
+
+const REGION_SHORT_NAMES: Record<string, string> = {
+  california: 'California',
+  new_york: 'New York',
+  texas: 'Texas',
+  ontario: 'Ontario',
+  uk: 'UK',
+  general: 'Rental',
+};
+
 function normalizeRoute(pathname: string): AppRoute {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if ((VALID_ROUTES as readonly string[]).includes(clean)) {
@@ -78,6 +98,10 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  useEffect(() => {
+    document.title = ROUTE_TITLES[route] ?? ROUTE_TITLES['/'];
+  }, [route]);
+
   const navigate = useCallback((path: string) => {
     const next = normalizeRoute(path);
     if (window.location.pathname !== next) {
@@ -92,10 +116,19 @@ export default function App() {
     navigate('/lease-check');
   }, [navigate]);
 
-  const resolveCurrentLeaseLabel = useCallback(() => {
-    const match = SAMPLE_LEASES.find((s) => s.id === selectedSampleId);
-    return match ? match.title : `Checked Lease (${new Date().toLocaleDateString()})`;
-  }, [selectedSampleId]);
+  const resolveCurrentLeaseLabel = useCallback(
+    (report?: AnalysisReport) => {
+      const match = SAMPLE_LEASES.find((s) => s.id === selectedSampleId);
+      if (match) return match.title;
+      if (report?.facts.monthlyRentUsd) {
+        const cur = report.facts.currencySymbol || '$';
+        const regionLabel = REGION_SHORT_NAMES[report.facts.region] ?? 'Rental';
+        return `${cur}${report.facts.monthlyRentUsd.toLocaleString()}/mo · ${regionLabel} Lease`;
+      }
+      return `Checked Lease (${new Date().toLocaleDateString()})`;
+    },
+    [selectedSampleId]
+  );
 
   const handleAuthSuccess = useCallback(
     async (signedInUser: AuthUser) => {
@@ -104,7 +137,7 @@ export default function App() {
         try {
           const snapshot = buildSavedLeaseFromReport(
             pendingReportToSave,
-            resolveCurrentLeaseLabel()
+            resolveCurrentLeaseLabel(pendingReportToSave)
           );
           await saveLeaseToVault(signedInUser, snapshot);
         } catch {
@@ -135,7 +168,7 @@ export default function App() {
         navigate('/signup');
         return;
       }
-      const snapshot = buildSavedLeaseFromReport(report, resolveCurrentLeaseLabel());
+      const snapshot = buildSavedLeaseFromReport(report, resolveCurrentLeaseLabel(report));
       await saveLeaseToVault(user, snapshot);
       navigate('/insights');
     },

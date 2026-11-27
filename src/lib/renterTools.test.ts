@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildMailtoHref,
   calculateChecklistProgress,
+  createCustomMoveInItem,
   exportMoveInReport,
   generateLandlordLetter,
   INITIAL_MOVE_IN_ITEMS,
@@ -36,17 +38,34 @@ test('Generates landlord negotiation letters cleanly in English, Spanish, and Fr
   assert.ok(fr.body.includes('Bonjour'));
 });
 
-test('Move-in checklist progress math and plain-text export work accurately', () => {
-  const updated = INITIAL_MOVE_IN_ITEMS.map((item, idx) =>
+test('Move-in checklist progress math, custom items, and plain-text export work accurately', () => {
+  const custom = createCustomMoveInItem('Living & Bedroom', 'Balcony sliding door latch');
+  assert.ok(custom);
+  assert.equal(custom.isCustom, true);
+  assert.equal(createCustomMoveInItem('Kitchen', 'hi'), null);
+
+  const combined = [...INITIAL_MOVE_IN_ITEMS, custom];
+  const updated = combined.map((item, idx) =>
     idx < 3 ? { ...item, checked: true, note: idx === 0 ? 'Battery replaced' : '' } : item
   );
   const progress = calculateChecklistProgress(updated);
   assert.equal(progress.completed, 3);
-  assert.equal(progress.total, INITIAL_MOVE_IN_ITEMS.length);
-  assert.equal(progress.percent, Math.round((3 / INITIAL_MOVE_IN_ITEMS.length) * 100));
+  assert.equal(progress.total, INITIAL_MOVE_IN_ITEMS.length + 1);
+  assert.equal(progress.percent, Math.round((3 / (INITIAL_MOVE_IN_ITEMS.length + 1)) * 100));
 
   const exported = exportMoveInReport(updated, 'Apt Unit B');
   assert.ok(exported.includes('PRIVLENS — DAY-1 MOVE-IN CONDITION RECORD'));
   assert.ok(exported.includes('Battery replaced'));
+  assert.ok(exported.includes('Balcony sliding door latch'));
   assert.ok(exported.includes('[X]'));
+});
+
+test('buildMailtoHref safely encodes subject and caps long bodies cleanly', () => {
+  const href = buildMailtoHref('Quick lease question & update', 'Hello,\n\nCan we clarify 5%?');
+  assert.ok(href.startsWith('mailto:?subject='));
+  assert.ok(href.includes('Quick%20lease%20question%20%26%20update'));
+  assert.ok(href.includes('5%25'));
+
+  const longHref = buildMailtoHref('Long draft', 'A'.repeat(2500));
+  assert.ok(longHref.endsWith('...'));
 });

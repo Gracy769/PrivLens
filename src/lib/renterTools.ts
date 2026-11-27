@@ -223,13 +223,44 @@ export function generateCombinedFlagsLetter(params: {
   };
 }
 
+export function buildMailtoHref(subject: string, body: string): string {
+  const safeSubject = subject.trim().slice(0, 180);
+  // Keep body comfortably within cross-client mailto URI limits (~1,800 chars)
+  const trimmedBody = body.trim();
+  const safeBody =
+    trimmedBody.length > 1650 ? `${trimmedBody.slice(0, 1647).trim()}...` : trimmedBody;
+  return `mailto:?subject=${encodeURIComponent(safeSubject)}&body=${encodeURIComponent(safeBody)}`;
+}
+
+export type MoveInRoom =
+  | 'Entry & Safety'
+  | 'Kitchen'
+  | 'Bathroom'
+  | 'Living & Bedroom'
+  | 'Keys & Meters';
+
 export interface MoveInItem {
   id: string;
-  room: 'Entry & Safety' | 'Kitchen' | 'Bathroom' | 'Living & Bedroom' | 'Keys & Meters';
+  room: MoveInRoom;
   label: string;
   tip: string;
   checked: boolean;
   note: string;
+  isCustom?: boolean;
+}
+
+export function createCustomMoveInItem(room: MoveInRoom, rawLabel: string): MoveInItem | null {
+  const label = rawLabel.trim().slice(0, 120);
+  if (label.length < 3) return null;
+  return {
+    id: `custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    room,
+    label,
+    tip: 'Custom unit item — note condition and snap a dated photo on move-in day.',
+    checked: false,
+    note: '',
+    isCustom: true,
+  };
 }
 
 export const INITIAL_MOVE_IN_ITEMS: MoveInItem[] = [

@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, Download, Printer, RotateCcw, Shield } from 'lucide-react';
+import { Check, Download, Plus, Printer, RotateCcw, Shield, X } from 'lucide-react';
 import {
   calculateChecklistProgress,
+  createCustomMoveInItem,
   exportMoveInReport,
   INITIAL_MOVE_IN_ITEMS,
   type MoveInItem,
+  type MoveInRoom,
 } from '../lib/renterTools';
 import {
   clearMoveInChecklistState,
@@ -29,6 +31,8 @@ export function MoveInChecklistPage() {
   });
   const [activeRoom, setActiveRoom] = useState<(typeof ROOMS)[number]>('All Rooms');
   const [unitLabel, setUnitLabel] = useState(() => loadMoveInChecklistState()?.unitLabel ?? '');
+  const [customLabel, setCustomLabel] = useState('');
+  const [customRoom, setCustomRoom] = useState<MoveInRoom>('Living & Bedroom');
 
   useEffect(() => {
     saveMoveInChecklistState({ items, unitLabel });
@@ -55,6 +59,20 @@ export function MoveInChecklistPage() {
     clearMoveInChecklistState();
     setItems(INITIAL_MOVE_IN_ITEMS.map((i) => ({ ...i, checked: false, note: '' })));
     setUnitLabel('');
+    setCustomLabel('');
+  };
+
+  const handleAddCustomItem = (e: React.FormEvent) => {
+    e.preventDefault();
+    const roomToUse: MoveInRoom = activeRoom === 'All Rooms' ? customRoom : activeRoom;
+    const created = createCustomMoveInItem(roomToUse, customLabel);
+    if (!created) return;
+    setItems((prev) => [...prev, created]);
+    setCustomLabel('');
+  };
+
+  const handleRemoveCustomItem = (id: string) => {
+    setItems((prev) => prev.filter((item) => item.id !== id));
   };
 
   const handleExportTxt = () => {
@@ -211,9 +229,21 @@ export function MoveInChecklistPage() {
                       >
                         {item.label}
                       </p>
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#8C8C8C]">
-                        {item.room}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-[#8C8C8C]">
+                          {item.room}
+                        </span>
+                        {item.isCustom && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveCustomItem(item.id)}
+                            aria-label={`Remove custom item ${item.label}`}
+                            className="cursor-pointer rounded p-0.5 text-[#9A9A9A] hover:text-rose-600 no-print"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <p className="text-xs text-[#6E6E6E]">{item.tip}</p>
 
@@ -229,6 +259,47 @@ export function MoveInChecklistPage() {
               </div>
             ))}
           </div>
+
+          {/* Add Custom Unit-Specific Inspection Item */}
+          <form
+            onSubmit={handleAddCustomItem}
+            className="rounded-xl border border-dashed border-black/[0.15] bg-[#FAFAFA] p-4 flex flex-col sm:flex-row gap-2.5 no-print"
+          >
+            <label htmlFor="custom-movein-item" className="sr-only">
+              Add custom move-in inspection item
+            </label>
+            <input
+              id="custom-movein-item"
+              type="text"
+              maxLength={120}
+              value={customLabel}
+              onChange={(e) => setCustomLabel(e.target.value)}
+              placeholder="Add unit-specific check (e.g., Balcony sliding door, Assigned parking spot #14)..."
+              className="flex-1 rounded-lg border border-black/[0.14] bg-white px-3.5 py-2 text-xs text-[#4A4A4A] placeholder:text-[#9A9A9A] focus:border-[#FF0083] focus:outline-none"
+            />
+            {activeRoom === 'All Rooms' && (
+              <select
+                aria-label="Room category for custom item"
+                value={customRoom}
+                onChange={(e) => setCustomRoom(e.target.value as MoveInRoom)}
+                className="rounded-lg border border-black/[0.14] bg-white px-3 py-2 text-xs font-semibold text-[#4A4A4A] focus:border-[#FF0083] focus:outline-none"
+              >
+                {ROOMS.filter((r): r is MoveInRoom => r !== 'All Rooms').map((room) => (
+                  <option key={room} value={room}>
+                    {room}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="submit"
+              disabled={customLabel.trim().length < 3}
+              className="inline-flex items-center justify-center gap-1.5 cursor-pointer rounded-md bg-[#4A4A4A] px-4 py-2 text-xs font-bold text-white hover:bg-[#333333] disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Item
+            </button>
+          </form>
 
           <p className="flex items-center gap-2 text-xs text-[#7A7A7A] pt-2">
             <Shield className="h-3.5 w-3.5 text-[#14D8B4] shrink-0" />

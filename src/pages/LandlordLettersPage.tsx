@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, Copy, Download, Mail, Sparkles, X } from 'lucide-react';
+import { Check, Copy, Download, ExternalLink, Mail, Sparkles, X } from 'lucide-react';
 import {
+  buildMailtoHref,
   generateCombinedFlagsLetter,
   generateLandlordLetter,
   LETTER_SCENARIOS,
@@ -43,10 +44,10 @@ export function LandlordLettersPage({
       if (prefilledLanguage) {
         setLanguage(prefilledLanguage);
       }
-    } else if (scenario === 'detected_flags') {
-      setScenario('late_fee');
+    } else {
+      setScenario((prev) => (prev === 'detected_flags' ? 'late_fee' : prev));
     }
-  }, [prefilledFlags, prefilledLanguage, scenario]);
+  }, [prefilledFlags, prefilledLanguage]);
 
   const activeMeta = useMemo(
     () =>
@@ -291,7 +292,14 @@ export function LandlordLettersPage({
                 Ready-to-Send Draft
               </div>
 
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={buildMailtoHref(letter.subject, letter.body)}
+                  className="inline-flex items-center gap-1.5 cursor-pointer rounded-md border border-black/[0.12] bg-white px-3.5 py-2 text-xs font-bold text-[#4A4A4A] hover:border-[#4A4A4A] transition-colors whitespace-nowrap"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Open in Mail App
+                </a>
                 <button
                   type="button"
                   onClick={handleDownload}

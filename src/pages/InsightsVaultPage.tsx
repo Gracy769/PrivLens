@@ -4,14 +4,17 @@ import {
   CalendarPlus,
   Check,
   Copy,
+  ExternalLink,
   Loader2,
   Lock,
+  Pencil,
   Plus,
   Printer,
   RefreshCw,
   ShieldCheck,
   Trash2,
   Users,
+  X,
 } from 'lucide-react';
 import type { AuthUser } from '../lib/authService';
 import { SAMPLE_LEASES } from '../data/sampleLeases';
@@ -30,6 +33,7 @@ import {
   type RenterProfile,
   type SavedAnonymizedLease,
 } from '../lib/insightsMath';
+import { buildMailtoHref } from '../lib/renterTools';
 import {
   buildSavedLeaseFromReport,
   deleteLeaseFromVault,
@@ -92,6 +96,11 @@ export function InsightsVaultPage({
     return nextMonth.toISOString().slice(0, 10);
   });
   const [icsDownloaded, setIcsDownloaded] = useState(false);
+
+  // Inline saved-lease rename state
+  const [renamingLeaseId, setRenamingLeaseId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState<string>('');
+  const [savingRename, setSavingRename] = useState(false);
 
   const loadVaultData = useCallback(async (activeUser: AuthUser) => {
     setLoading(true);
@@ -278,8 +287,39 @@ export function InsightsVaultPage({
     try {
       await deleteLeaseFromVault(user, leaseId);
       setLeases((prev) => prev.filter((l) => l.id !== leaseId));
+      if (renamingLeaseId === leaseId) {
+        setRenamingLeaseId(null);
+        setRenameDraft('');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to remove saved lease.');
+    }
+  };
+
+  const handleStartRename = (lease: SavedAnonymizedLease) => {
+    setError('');
+    setRenamingLeaseId(lease.id);
+    setRenameDraft(lease.label);
+  };
+
+  const handleSaveRename = async (leaseId: string) => {
+    if (!user) return;
+    const clean = renameDraft.trim().slice(0, 80);
+    if (clean.length < 2) {
+      setError('Lease nickname must be at least 2 characters.');
+      return;
+    }
+    setSavingRename(true);
+    setError('');
+    try {
+      const res = await updateSavedLeaseInVault(user, leaseId, { label: clean });
+      setLeases((prev) => prev.map((l) => (l.id === leaseId ? res.lease : l)));
+      setRenamingLeaseId(null);
+      setRenameDraft('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to rename saved lease.');
+    } finally {
+      setSavingRename(false);
     }
   };
 
@@ -636,6 +676,60 @@ export function InsightsVaultPage({
               <span className="text-xs font-bold text-[#7A7A7A] mr-1">Inspecting lease:</span>
               {leases.map((lease) => {
                 const active = lease.id === activeLease.id;
+                const isRenaming = renamingLeaseId === lease.id;
+
+                if (isRenaming) {
+                  return (
+                    <form
+                      key={lease.id}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleSaveRename(lease.id);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#FF0083] bg-white px-2 py-1"
+                    >
+                      <label htmlFor={`rename-lease-${lease.id}`} className="sr-only">
+                        Rename saved lease
+                      </label>
+                      <input
+                        id={`rename-lease-${lease.id}`}
+                        type="text"
+                        autoFocus
+                        maxLength={80}
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            setRenamingLeaseId(null);
+                            setRenameDraft('');
+                          }
+                        }}
+                        placeholder="e.g. Sunny 2BR Apt"
+                        className="w-40 text-xs font-semibold text-[#4A4A4A] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={savingRename}
+                        aria-label="Save lease nickname"
+                        className="cursor-pointer rounded p-1 text-[#0B9E83] hover:bg-[#E7FBF4] disabled:opacity-50"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRenamingLeaseId(null);
+                          setRenameDraft('');
+                        }}
+                        aria-label="Cancel rename"
+                        className="cursor-pointer rounded p-1 text-[#8C8C8C] hover:text-[#4A4A4A]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </form>
+                  );
+                }
+
                 return (
                   <div
                     key={lease.id}
@@ -653,6 +747,14 @@ export function InsightsVaultPage({
                       }`}
                     >
                       {lease.label}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleStartRename(lease)}
+                      aria-label={`Rename ${lease.label}`}
+                      className="cursor-pointer px-1.5 py-1.5 text-[#9A9A9A] hover:text-[#4A4A4A]"
+                    >
+                      <Pencil className="h-3 w-3" />
                     </button>
                     <button
                       type="button"
@@ -895,24 +997,41 @@ export function InsightsVaultPage({
                     <p className="text-xs text-[#636363]">
                       <strong className="text-[#4A4A4A]">Renewal watch-out:</strong> {brief.renewalWatchout}
                     </p>
-                    <button
-                      type="button"
-                      onClick={handleCopyBriefEmail}
-                      data-testid="copy-brief-email-btn"
-                      className="inline-flex items-center justify-center gap-1.5 cursor-pointer rounded-md border border-black/[0.14] bg-white px-3.5 py-2 text-xs font-bold text-[#4A4A4A] hover:border-[#FF0083] hover:text-[#FF0083] transition-colors whitespace-nowrap shrink-0 no-print"
-                    >
-                      {copiedBriefEmail ? (
-                        <>
-                          <Check className="h-3.5 w-3.5 text-[#0B9E83]" />
-                          Landlord Email Copied
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3.5 w-3.5" />
-                          Copy Negotiation Email
-                        </>
-                      )}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0 no-print">
+                      {(() => {
+                        const letter = buildNegotiationBriefLetter(
+                          brief,
+                          (effectiveActiveLease ?? activeLease).label
+                        );
+                        return (
+                          <a
+                            href={buildMailtoHref(letter.subject, letter.body)}
+                            className="inline-flex items-center justify-center gap-1.5 cursor-pointer rounded-md border border-black/[0.14] bg-white px-3 py-2 text-xs font-bold text-[#4A4A4A] hover:border-[#4A4A4A] transition-colors whitespace-nowrap shrink-0"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            Open in Mail App
+                          </a>
+                        );
+                      })()}
+                      <button
+                        type="button"
+                        onClick={handleCopyBriefEmail}
+                        data-testid="copy-brief-email-btn"
+                        className="inline-flex items-center justify-center gap-1.5 cursor-pointer rounded-md border border-black/[0.14] bg-white px-3.5 py-2 text-xs font-bold text-[#4A4A4A] hover:border-[#FF0083] hover:text-[#FF0083] transition-colors whitespace-nowrap shrink-0"
+                      >
+                        {copiedBriefEmail ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-[#0B9E83]" />
+                            Landlord Email Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            Copy Negotiation Email
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
                   <p className="flex items-center gap-2 text-xs text-[#7A7A7A]">
                     <ShieldCheck className="h-3.5 w-3.5 text-[#14D8B4] shrink-0" />
