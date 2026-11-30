@@ -50,6 +50,8 @@ npx tsx --test src/lib/*.test.ts src/landing/data/demoLease.test.ts
 
 In the Firebase Console, open **AI Services → AI Logic → Get started** and select **Gemini Developer API**. This provisions the Firebase AI Logic provider configuration required by the client SDK. Register the web app with App Check using reCAPTCHA Enterprise and add the production domain to the reCAPTCHA key's allowed domains.
 
+Authentication providers are managed in `firebase.json`: Email/Password and Google Sign-In are enabled for the production project. Apply provider changes with `npx firebase-tools deploy --only auth --project privlens-2026-gracy769`.
+
 Copy `.env.example` to `.env.local` and replace the `$API_KEY` placeholders with your Firebase Web App credentials from **Project settings → Your apps**:
 
 ```env

@@ -1,7 +1,14 @@
 {
   "auth": {
     "providers": {
-      "emailPassword": true
+      "emailPassword": true,
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "PrivLens",
+        "supportEmail": "graceperez769@gmail.com",
+        "authorizedRedirectUris": [
+          "https://privlens.pages.dev"
+        ]
+      }
     }
   }
 }
