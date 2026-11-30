@@ -35,6 +35,34 @@ test('Street address redaction includes a trailing ZIP code even without a state
   assert.ok(redacted.includes('[ADDRESS_1]'));
 });
 
+test('Redacts international IBANs, UK postcodes, labeled postal codes, and non-US phones', () => {
+  const source =
+    'TENANT: AMINA DESAI; IBAN: GB82 WEST 1234 5698 7654 32; Postcode: SW1A 1AA; Phone: +33 6 12 34 56 78.';
+  const spans = buildTwoLayerRedactions(source, []);
+  const redacted = applyRedactions(source, spans);
+
+  for (const privateValue of [
+    'AMINA DESAI',
+    'GB82 WEST 1234 5698 7654 32',
+    'SW1A 1AA',
+    '+33 6 12 34 56 78',
+  ]) {
+    assert.ok(!redacted.includes(privateValue), `${privateValue} should be redacted`);
+  }
+  assert.ok(spans.some((span) => span.category === 'ACCOUNT'));
+  assert.ok(spans.some((span) => span.category === 'ZIP'));
+  assert.ok(spans.some((span) => span.category === 'PHONE'));
+});
+
+test('Redacts named international postal codes without consuming following text', () => {
+  const source = 'Postal Code: 75008 Paris is the mailing district.';
+  const spans = buildTwoLayerRedactions(source, []);
+  const redacted = applyRedactions(source, spans);
+
+  assert.ok(!redacted.includes('75008'));
+  assert.ok(redacted.includes('Paris is the mailing district.'));
+});
+
 test('Layer 1 Nano candidates merge cleanly with Layer 2 regex without index corruption', () => {
   const sample = 'Tenant: Alex Morgan lives at 120 Oak Street and uses email alex@example.test.';
   const spans = buildTwoLayerRedactions(sample, [

@@ -51,8 +51,8 @@ export function isFirebaseConfigured(): boolean {
 }
 
 export function isAppCheckConfigured(): boolean {
-  return (
-    FIREBASE_CONFIG.appCheckDebug ||
-    !isPlaceholderValue(FIREBASE_CONFIG.recaptchaSiteKey)
-  );
+  const host = typeof window === 'undefined' ? '' : window.location?.hostname || '';
+  const isLocalhost = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  return !isPlaceholderValue(FIREBASE_CONFIG.recaptchaSiteKey) ||
+    (FIREBASE_CONFIG.appCheckDebug && isLocalhost);
 }

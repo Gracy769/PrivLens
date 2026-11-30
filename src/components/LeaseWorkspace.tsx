@@ -36,7 +36,12 @@ import {
   type SavedAnonymizedSummary,
 } from '../lib/storage';
 import { extractTextFromPdfFile } from '../lib/pdfExtractor';
-import { sanitizeUntrustedDocumentText } from '../lib/nanoEngine';
+import { recordAiDiagnostic } from '../lib/insightsApi';
+import {
+  sanitizeUntrustedDocumentText,
+  TOKEN_BUDGETS,
+  trimFactsToTokenBudget,
+} from '../lib/nanoEngine';
 import { ApproveBeforeSendPanel } from './ApproveBeforeSendPanel';
 import { AnalysisReportPanel } from './AnalysisReportPanel';
 import type {
@@ -119,6 +124,7 @@ export function LeaseWorkspace({
   // Stage 2 Analysis State
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [report, setReport] = useState<AnalysisReport | null>(null);
+  const [analysisError, setAnalysisError] = useState('');
 
   // Opt-in local summaries & wipe confirmation
   const [optInSaved, setOptInSaved] = useState<boolean>(false);
@@ -205,9 +211,17 @@ export function LeaseWorkspace({
     [step, redactedText, region, language]
   );
 
-  const payloadJson = useMemo(
-    () => (step >= 2 ? JSON.stringify(facts, null, 2) : '{}'),
+  const approvedFacts = useMemo(
+    () =>
+      step >= 2
+        ? trimFactsToTokenBudget(facts, TOKEN_BUDGETS.NANO_STAGE2_FACTS_MAX_TOKENS).facts
+        : facts,
     [step, facts]
+  );
+
+  const payloadJson = useMemo(
+    () => (step >= 2 ? JSON.stringify(approvedFacts, null, 2) : '{}'),
+    [step, approvedFacts]
   );
 
   const leakAudit = useMemo(
@@ -339,6 +353,10 @@ export function LeaseWorkspace({
       setStage1ExternalRequests(result.externalRequestsCount ?? 0);
       setHasCompletedStage1(true);
       setStep(2);
+    } catch (err) {
+      setInputError(
+        err instanceof Error ? err.message : 'On-device redaction could not finish. Please try again.'
+      );
     } finally {
       setIsRedacting(false);
       setChunkProgressText('');
@@ -347,14 +365,17 @@ export function LeaseWorkspace({
 
   const handleAddManualRedaction = (term: string, category: PiiCategory) => {
     setSpans((prev) => addManualRedaction(rawLeaseText, prev, term, category));
+    setReport(null);
   };
 
   const handleToggleSpan = (spanId: string) => {
     setSpans((prev) => toggleRedactionSpan(prev, spanId));
+    setReport(null);
   };
 
   const handleApproveAndAnalyze = async (preferOnDeviceOnly: boolean) => {
     setIsAnalyzing(true);
+    setAnalysisError('');
     try {
       const nextReport = await runStage2FactsAnalysis(facts, {
         stage1Source,
@@ -363,8 +384,58 @@ export function LeaseWorkspace({
         spans,
       });
       setReport(nextReport);
+      recordAiDiagnostic({
+        eventType: nextReport.stage2Source === 'LOCAL_FALLBACK' ? 'analysis_fallback' : 'analysis_completed',
+        source: nextReport.stage2Source,
+        errorCategory: nextReport.diagnosticErrorCategory ??
+          (nextReport.fallbackReason === 'offline' ? 'offline' : 'none'),
+      });
       setOptInSaved(false);
       setStep(3);
+    } catch (err) {
+      recordAiDiagnostic({
+        eventType: 'analysis_fallback',
+        source: 'LOCAL_FALLBACK',
+        errorCategory: 'unknown',
+      });
+      setAnalysisError(
+        err instanceof Error
+          ? err.message
+          : 'Analysis could not finish. Your reviewed facts are still available to retry.'
+      );
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  const handleRetryCloudAnalysis = async () => {
+    if (!leakAudit.passed || capabilities.isOffline) return;
+    setIsAnalyzing(true);
+    setAnalysisError('');
+    try {
+      const nextReport = await runStage2FactsAnalysis(facts, {
+        stage1Source,
+        preferOnDeviceOnly: false,
+        simulateOffline: false,
+        spans,
+      });
+      setReport(nextReport);
+      recordAiDiagnostic({
+        eventType: nextReport.stage2Source === 'LOCAL_FALLBACK' ? 'analysis_fallback' : 'analysis_completed',
+        source: nextReport.stage2Source,
+        errorCategory: nextReport.diagnosticErrorCategory ?? 'none',
+      });
+    } catch (err) {
+      recordAiDiagnostic({
+        eventType: 'analysis_fallback',
+        source: 'LOCAL_FALLBACK',
+        errorCategory: 'unknown',
+      });
+      setAnalysisError(
+        err instanceof Error
+          ? err.message
+          : 'Firebase AI Logic could not finish. Your reviewed facts remain available to retry.'
+      );
     } finally {
       setIsAnalyzing(false);
     }
@@ -401,11 +472,13 @@ export function LeaseWorkspace({
     ? 'Offline Mode · Local Regex & Offline Analyzer'
     : capabilities.nanoStatus === 'available'
     ? capabilities.firebaseConfigured
-      ? 'Hybrid Ready · Gemini Nano On-Device + Cloud Gemini'
-      : 'On-Device Nano Ready · Local Privacy Mode'
-    : capabilities.firebaseConfigured
-    ? 'Local Regex Firewall + Cloud Gemini Fallback'
-    : 'Local Privacy Mode · On-Device Protection Active';
+      ? capabilities.appCheckConfigured
+        ? 'Hybrid Ready · Gemini Nano First + Firebase AI Logic'
+        : 'Gemini Nano Ready · App Check Needed for Cloud'
+      : 'Gemini Nano Ready · Local Privacy Mode'
+    : capabilities.firebaseConfigured && capabilities.appCheckConfigured
+    ? 'Local Regex Firewall · Firebase AI Logic After Approval'
+    : 'Local Regex Firewall · Cloud Inference Unavailable';
 
   return (
     <section id="workspace" className="bg-[#F7F7F7] py-16 md:py-20">
@@ -746,7 +819,7 @@ export function LeaseWorkspace({
                 <ApproveBeforeSendPanel
                   rawLeaseText={rawLeaseText}
                   spans={spans}
-                  facts={facts}
+                  facts={approvedFacts}
                   payloadJson={payloadJson}
                   leakAudit={leakAudit}
                   stage1Source={stage1Source}
@@ -755,7 +828,9 @@ export function LeaseWorkspace({
                   stage1ExternalRequests={stage1ExternalRequests}
                   isOffline={capabilities.isOffline}
                   firebaseConfigured={capabilities.firebaseConfigured}
+                  appCheckConfigured={capabilities.appCheckConfigured}
                   isAnalyzing={isAnalyzing}
+                  analysisError={analysisError}
                   onAddManualRedaction={handleAddManualRedaction}
                   onToggleSpan={handleToggleSpan}
                   onBack={() => setStep(1)}
@@ -782,6 +857,8 @@ export function LeaseWorkspace({
                   onDeleteEverything={handleDeleteEverything}
                   onDraftEmailFromFlags={onDraftEmailFromFlags}
                   onSaveToInsights={onSaveToInsights}
+                  onRetryAnalysis={handleRetryCloudAnalysis}
+                  isRetrying={isAnalyzing}
                 />
               </motion.div>
             )}

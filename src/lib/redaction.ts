@@ -40,6 +40,12 @@ const REGEX_PATTERNS: Array<{ category: PiiCategory; regex: RegExp; group?: numb
       /\b(?:Acct|Account|Routing|IBAN|DL|Driver'?s?\s*License|ID)(?:[ \t]+(?:for[ \t]+[A-Za-z]+|No\.?|Number))?[ \t]*[:#]?[ \t]*([A-Z0-9-]{6,20})\b/gi,
     group: 1,
   },
+  // International Bank Account Numbers, including the common spaced format
+  {
+    category: 'ACCOUNT',
+    regex: /\b(?:IBAN[ \t]*[:#]?[ \t]*)?([A-Z]{2}\d{2}(?:[ \t]?[A-Z0-9]){11,30})\b/gi,
+    group: 1,
+  },
   // Date of Birth (DOB)
   {
     category: 'CUSTOM',
@@ -77,25 +83,40 @@ const REGEX_PATTERNS: Array<{ category: PiiCategory; regex: RegExp; group?: numb
       /\b(?:[A-Z]{2}[ \t]+|ZIP(?:[ \t]+Code)?[ \t]*[:#]?[ \t]*)(\d{5}(?:-\d{4})?|[A-Z]\d[A-Z] ?\d[A-Z]\d)\b/g,
     group: 1,
   },
+  // Labeled international postal formats and UK postcodes
+  {
+    category: 'ZIP',
+    regex: /\b(?:Postal[ \t]+Code|Postcode|PIN[ \t]+Code)[ \t]*[:#]?[ \t]*([A-Z0-9][A-Z0-9 -]{1,8}[A-Z0-9])\b/gi,
+    group: 1,
+  },
+  {
+    category: 'ZIP',
+    regex: /\b(?:GIR[ \t]?0AA|[A-Z]{1,2}\d[A-Z\d]?[ \t]?\d[ABD-HJLNP-UW-Z]{2})\b/gi,
+  },
+  // International numbers with country code, spaces, parentheses, or hyphens
+  {
+    category: 'PHONE',
+    regex: /\+\d{1,3}(?:[ \t().-]*\d){7,14}\b/g,
+  },
   // Preamble party names: e.g. between Jordan A. Rivera ("Tenant") and Maple Court Holdings LLC ("Landlord")
   {
     category: 'NAME',
     regex:
-      /\b(?:between|and)[ \t]+([A-Z][A-Za-z.'-]+(?:[ \t]+[A-Z][A-Za-z0-9&.'-]+){1,4})[ \t]*\(["']?(?:Tenant|Lessee|Landlord|Lessor|Owner|Resident)["']?\)/g,
+      /\b(?:between|and)[ \t]+([A-Z][A-Za-z.'-]+(?:[ \t]+[A-Z][A-Za-z0-9&.'-]+){1,4})[ \t]*\(["']?(?:Tenant|Lessee|Landlord|Lessor|Owner|Resident)["']?\)/gi,
     group: 1,
   },
   // Labeled personal names (strictly single-line via [ \t]+)
   {
     category: 'NAME',
     regex:
-      /\b(?:Tenant|Lessee|Co-?signer|Emergency[ \t]+Contact|Resident|Contact|c\/o)[ \t]*:[ \t]*([A-Z][a-zA-Z'-]+(?:[ \t]+[A-Z][a-zA-Z'-]+){1,2})/g,
+      /\b(?:Tenant|Lessee|Co-?signer|Emergency[ \t]+Contact|Resident|Contact|c\/o)[ \t]*:[ \t]*([A-Z][a-zA-Z'-]+(?:[ \t]+[A-Z][a-zA-Z'-]+){1,2})/gi,
     group: 1,
   },
   // Landlord individual or named entity on labeled line (strictly single-line)
   {
     category: 'NAME',
     regex:
-      /\b(?:Landlord|Lessor|Property[ \t]+Manager)[ \t]*:[ \t]*([A-Z][A-Za-z0-9&.'-]+(?:[ \t]+[A-Z][A-Za-z0-9&.'-]+){1,4})/g,
+      /\b(?:Landlord|Lessor|Property[ \t]+Manager)[ \t]*:[ \t]*([A-Z][A-Za-z0-9&.'-]+(?:[ \t]+[A-Z][A-Za-z0-9&.'-]+){1,4})/gi,
     group: 1,
   },
 ];
@@ -123,6 +144,7 @@ function collectRegexCandidates(text: string): CandidateSpan[] {
       if (!trimmed) continue;
       // Avoid matching words like "Account Holder" or "ID Verification" as account numbers
       if (rule.category === 'ACCOUNT' && !/\d/.test(trimmed)) continue;
+      if (rule.category === 'ZIP' && !/\d/.test(trimmed)) continue;
       const leadTrim = value.indexOf(trimmed);
       const finalStart = start + Math.max(0, leadTrim);
       const finalEnd = finalStart + trimmed.length;

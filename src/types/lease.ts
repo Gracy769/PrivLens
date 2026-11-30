@@ -88,6 +88,8 @@ export interface AnalysisReport {
   modelUsed: string;
   generatedAt: string;
   disclaimer: string;
+  fallbackReason?: 'offline' | 'cloud_unavailable' | 'firebase_unconfigured' | 'app_check_unconfigured' | 'local_only' | 'safety_gate';
+  diagnosticErrorCategory?: 'offline' | 'app_check' | 'quota' | 'model' | 'unknown';
 }
 
 export interface LeakAuditResult {

@@ -257,6 +257,21 @@ export const NO_FLAGS_TEXT: Record<LanguageCode, string> = {
   fr: 'Aucun point d’alerte détecté dans ce qui a pu être lu. Relisez toujours le bail complet ou consultez un organisme local de défense des locataires avant de signer.',
 };
 
+export function hasDirectClauseEvidence(
+  flag: LeaseCheckFlag,
+  facts: AnonymizedLeaseFacts
+): boolean {
+  const normalize = (value: string) =>
+    value.normalize('NFKC').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+  const quote = normalize(flag.quotedClause);
+  if (!quote || quote === normalize('Referenced in anonymized lease terms.')) return false;
+  return facts.anonymizedClauses.some(
+    (clause) =>
+      normalize(clause.redactedExcerpt) === quote &&
+      normalize(clause.sectionRef) === normalize(flag.sectionRef)
+  );
+}
+
 function getClause(facts: AnonymizedLeaseFacts, category: string): LeaseClauseSnippet {
   return (
     facts.anonymizedClauses.find((c) => c.category === category) || {

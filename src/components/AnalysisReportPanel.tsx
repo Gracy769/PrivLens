@@ -9,13 +9,14 @@ import {
   Copy,
   Download,
   Info,
+  LoaderCircle,
   Mail,
   Printer,
   Square,
   Trash2,
   Volume2,
 } from 'lucide-react';
-import { buildChecklistText } from '../lib/leaseAnalyzer';
+import { buildChecklistText, hasDirectClauseEvidence } from '../lib/leaseAnalyzer';
 import { speakClauseAloud, stopActiveAudio } from '../lib/hybridAiService';
 import type {
   AnalysisReport,
@@ -52,6 +53,10 @@ const REPORT_UI: Record<
     worthClarifying: string;
     standardNote: string;
     readFullReview: string;
+    sourceMatched: string;
+    sourceReview: string;
+    retryAnalysis: string;
+    retrying: string;
   }
 > = {
   en: {
@@ -80,6 +85,10 @@ const REPORT_UI: Record<
     worthClarifying: 'Worth clarifying',
     standardNote: 'Standard note',
     readFullReview: 'Read full review',
+    sourceMatched: 'Quote matched to extracted clause',
+    sourceReview: 'Check this source text',
+    retryAnalysis: 'Retry hybrid analysis',
+    retrying: 'Retrying with approved facts…',
   },
   es: {
     stepTag: 'Paso 3 de 3 · Puntos para revisar',
@@ -107,6 +116,10 @@ const REPORT_UI: Record<
     worthClarifying: 'Para aclarar',
     standardNote: 'Nota estándar',
     readFullReview: 'Leer resumen completo',
+    sourceMatched: 'Cita vinculada a la cláusula extraída',
+    sourceReview: 'Revisa el texto de origen',
+    retryAnalysis: 'Reintentar el análisis híbrido',
+    retrying: 'Reintentando con los datos aprobados…',
   },
   fr: {
     stepTag: 'Étape 3 sur 3 · Points à vérifier',
@@ -134,6 +147,10 @@ const REPORT_UI: Record<
     worthClarifying: 'À clarifier',
     standardNote: 'Note standard',
     readFullReview: 'Lire tout le résumé',
+    sourceMatched: 'Citation liée à la clause extraite',
+    sourceReview: 'Vérifiez le texte source',
+    retryAnalysis: 'Réessayer l’analyse hybride',
+    retrying: 'Nouvel essai avec les faits approuvés…',
   },
 };
 
@@ -147,6 +164,8 @@ interface AnalysisReportPanelProps {
   onDeleteEverything: () => void;
   onDraftEmailFromFlags?: (flags: LeaseCheckFlag[], language: LanguageCode) => void;
   onSaveToInsights?: (report: AnalysisReport) => Promise<void> | void;
+  onRetryAnalysis?: () => void;
+  isRetrying?: boolean;
 }
 
 export function AnalysisReportPanel({
@@ -159,6 +178,8 @@ export function AnalysisReportPanel({
   onDeleteEverything,
   onDraftEmailFromFlags,
   onSaveToInsights,
+  onRetryAnalysis,
+  isRetrying = false,
 }: AnalysisReportPanelProps) {
   const [severityFilter, setSeverityFilter] = useState<'all' | FlagSeverity>('all');
   const [savingVault, setSavingVault] = useState(false);
@@ -256,6 +277,45 @@ export function AnalysisReportPanel({
     URL.revokeObjectURL(url);
   };
 
+  const handleExportEvidencePack = () => {
+    const evidencePack = {
+      format: 'PrivLens redacted evidence pack',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      privacy: 'Contains only the analyzed report and anonymized lease excerpts. Raw lease text is not included.',
+      report: {
+        generatedAt: report.generatedAt,
+        summary: report.summary,
+        stage1Source: report.stage1Source,
+        stage2Source: report.stage2Source,
+        modelUsed: report.modelUsed,
+        disclaimer: report.disclaimer,
+      },
+      clauses: report.flags.map((flag) => ({
+        severity: flag.severity,
+        category: flag.category,
+        title: flag.title,
+        section: flag.sectionRef,
+        sourceQuote: flag.quotedClause,
+        quoteMatchedToExtractedClause: hasDirectClauseEvidence(flag, report.facts),
+        explanation: flag.plainLanguage,
+        questionForLandlord: flag.questionForLandlord,
+      })),
+      anonymizedLeaseExcerpts: report.facts.anonymizedClauses,
+    };
+    const blob = new Blob([JSON.stringify(evidencePack, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `privlens-redacted-evidence-${report.facts.language}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
   const toggleCompare = (flagId: string) => {
     setExpandedCompareIds((prev) => ({ ...prev, [flagId]: !prev[flagId] }));
   };
@@ -338,6 +398,14 @@ export function AnalysisReportPanel({
           </button>
           <button
             type="button"
+            onClick={handleExportEvidencePack}
+            className="inline-flex items-center gap-1.5 cursor-pointer rounded-md border border-[#14D8B4]/50 bg-[#F4FEFA] px-3 py-2 text-xs font-semibold text-[#0B6B59] hover:bg-[#E7FBF4] whitespace-nowrap shrink-0"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Redacted evidence pack
+          </button>
+          <button
+            type="button"
             onClick={() => window.print()}
             className="inline-flex items-center gap-1.5 cursor-pointer rounded-md border border-black/[0.12] px-3 py-2 text-xs font-semibold text-[#4A4A4A] hover:bg-black/[0.03] whitespace-nowrap shrink-0"
           >
@@ -367,6 +435,35 @@ export function AnalysisReportPanel({
           <span className="font-medium text-[#0B9E83]">Audio: {audioEngineLabel}</span>
         )}
       </div>
+
+      {report.fallbackReason && report.fallbackReason !== 'local_only' && (
+        <div className="flex flex-col gap-3 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3.5 text-sm text-[#5C491A] sm:flex-row sm:items-center sm:justify-between">
+          <p>
+            {report.fallbackReason === 'offline'
+              ? 'This review was completed offline. Your approved facts remain in this browser; reconnect to retry the hybrid analysis.'
+              : report.fallbackReason === 'safety_gate'
+              ? 'The privacy audit blocked cloud analysis. Review the approved facts before trying again.'
+              : report.fallbackReason === 'firebase_unconfigured'
+              ? 'Firebase AI Logic is unavailable in this session. This result came from the local analyzer.'
+              : report.fallbackReason === 'app_check_unconfigured'
+              ? 'Firebase App Check is not configured, so cloud inference was not attempted. This result came from the local analyzer.'
+              : 'Cloud analysis was unavailable. This result came from the local analyzer; your approved facts are still available to retry.'}
+          </p>
+          {onRetryAnalysis &&
+            !isOffline &&
+            (report.fallbackReason === 'offline' || report.fallbackReason === 'cloud_unavailable') && (
+              <button
+                type="button"
+                disabled={isRetrying}
+                onClick={onRetryAnalysis}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md bg-[#4A4A4A] px-3.5 py-2 text-xs font-bold text-white transition-colors hover:bg-[#333333] disabled:cursor-wait disabled:opacity-60"
+              >
+                <LoaderCircle className={`h-3.5 w-3.5 ${isRetrying ? 'animate-spin' : ''}`} />
+                {isRetrying ? ui.retrying : ui.retryAnalysis}
+              </button>
+            )}
+        </div>
+      )}
 
       {/* Key Anonymized Lease Facts Strip (Tabular Numerals, Multi-Currency) */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
@@ -600,6 +697,17 @@ export function AnalysisReportPanel({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-bold uppercase tracking-wider text-[#7A7A7A]">
                       Grounded in your lease ({flag.sectionRef})
+                    </span>
+                    <span
+                      className={`rounded-full px-2.5 py-1 text-[10px] font-bold ${
+                        hasDirectClauseEvidence(flag, report.facts)
+                          ? 'bg-[#EBFBF7] text-[#0B6B59]'
+                          : 'bg-amber-50 text-amber-800'
+                      }`}
+                    >
+                      {hasDirectClauseEvidence(flag, report.facts)
+                        ? ui.sourceMatched
+                        : ui.sourceReview}
                     </span>
                     <button
                       type="button"

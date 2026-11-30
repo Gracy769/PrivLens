@@ -33,6 +33,9 @@ const LandlordLettersPage = lazy(() =>
 const MoveInChecklistPage = lazy(() =>
   import('./pages/MoveInChecklistPage').then((m) => ({ default: m.MoveInChecklistPage }))
 );
+const AdminDiagnosticsPage = lazy(() =>
+  import('./pages/AdminDiagnosticsPage').then((m) => ({ default: m.AdminDiagnosticsPage }))
+);
 
 const VALID_ROUTES = [
   '/',
@@ -43,6 +46,7 @@ const VALID_ROUTES = [
   '/privacy-firewall',
   '/landlord-letters',
   '/move-in-checklist',
+  '/admin/diagnostics',
 ] as const;
 
 type AppRoute = (typeof VALID_ROUTES)[number];
@@ -56,6 +60,7 @@ const ROUTE_TITLES: Record<AppRoute, string> = {
   '/move-in-checklist': 'Day-1 Move-In Checklist — PrivLens',
   '/login': 'Log In — PrivLens',
   '/signup': 'Create Account — PrivLens',
+  '/admin/diagnostics': 'AI Operations — PrivLens',
 };
 
 const REGION_SHORT_NAMES: Record<string, string> = {
@@ -253,6 +258,9 @@ export default function App() {
           )}
 
           {route === '/move-in-checklist' && <MoveInChecklistPage />}
+          {route === '/admin/diagnostics' && (
+            <AdminDiagnosticsPage user={user} onNavigate={navigate} />
+          )}
         </Suspense>
       </main>
 

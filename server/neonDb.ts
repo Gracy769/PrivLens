@@ -31,7 +31,6 @@ export function isNeonConfigured(): boolean {
 // =============================================================================
 const memoryProfiles = new Map<string, RenterProfile>();
 const memoryLeases = new Map<string, SavedAnonymizedLease[]>();
-const memoryAiCache = new Map<string, { responseJson: unknown; expiresAtMs: number; hitCount: number }>();
 
 const MAX_SAVED_LEASES_PER_USER = 20;
 const MAX_PREVIEW_USERS = 200;
@@ -371,84 +370,42 @@ export async function deleteSavedLease(userId: string, leaseId: string): Promise
   return true;
 }
 
-// =============================================================================
-// Tier-2 Shared AI Cache (Neon `ai_response_cache` with TTL + Auto-Pruning)
-// =============================================================================
-export async function getCachedAiResponse<T>(cacheKey: string): Promise<T | null> {
-  const sql = getNeonSql();
-  if (sql) {
-    const rows = await sql`
-      UPDATE ai_response_cache
-      SET hit_count = hit_count + 1
-      WHERE cache_key = ${cacheKey} AND expires_at > NOW()
-      RETURNING response_json
-    `;
-    if (rows.length === 0) return null;
-    return (rows[0] as { response_json: T }).response_json;
-  }
-
-  const entry = memoryAiCache.get(cacheKey);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAtMs) {
-    memoryAiCache.delete(cacheKey);
-    return null;
-  }
-  entry.hitCount += 1;
-  return entry.responseJson as T;
+export interface AiDiagnosticRow {
+  event_date: string;
+  event_type: string;
+  inference_source: string;
+  error_category: string;
+  event_count: number;
 }
 
-export async function setCachedAiResponse(
-  cacheKey: string,
-  modelName: string,
-  taskType: string,
-  responseObj: unknown,
-  ttlHours = 24
-): Promise<void> {
-  const safeTtlHours = Math.max(1, Math.min(168, Math.round(ttlHours)));
+export async function recordAiDiagnostic(event: {
+  eventType: string;
+  source: string;
+  errorCategory: string;
+}): Promise<void> {
   const sql = getNeonSql();
-  if (sql) {
-    const jsonPayload = JSON.stringify(responseObj);
-    const expiresAt = new Date(Date.now() + safeTtlHours * 3600 * 1000).toISOString();
-    await sql`
-      INSERT INTO ai_response_cache (
-        cache_key,
-        model_name,
-        task_type,
-        response_json,
-        hit_count,
-        created_at,
-        expires_at
-      )
-      VALUES (
-        ${cacheKey},
-        ${modelName},
-        ${taskType},
-        ${jsonPayload}::jsonb,
-        0,
-        NOW(),
-        ${expiresAt}::timestamptz
-      )
-      ON CONFLICT (cache_key) DO UPDATE SET
-        model_name = EXCLUDED.model_name,
-        response_json = EXCLUDED.response_json,
-        expires_at = EXCLUDED.expires_at
-    `;
-
-    // Probabilistic garbage collection (~5% of writes) to keep expired cache rows trimmed
-    if (Math.random() < 0.05) {
-      await sql`DELETE FROM ai_response_cache WHERE expires_at < NOW()`.catch(() => {});
-    }
-    return;
+  if (!sql) throw new Error('Neon diagnostics storage is not configured.');
+  await sql`
+    INSERT INTO ai_diagnostics_daily (event_date, event_type, inference_source, error_category, event_count)
+    VALUES (CURRENT_DATE, ${event.eventType}, ${event.source}, ${event.errorCategory}, 1)
+    ON CONFLICT (event_date, event_type, inference_source, error_category)
+    DO UPDATE SET event_count = ai_diagnostics_daily.event_count + 1
+  `;
+  if (Math.random() < 0.02) {
+    await sql`DELETE FROM ai_diagnostics_daily WHERE event_date < CURRENT_DATE - INTERVAL '90 days'`.catch(() => []);
   }
+}
 
-  // Bound in-memory cache size to 100 entries
-  if (memoryAiCache.size >= 100) {
-    const oldestKey = memoryAiCache.keys().next().value;
-    if (oldestKey) memoryAiCache.delete(oldestKey);
-  }
-  memoryAiCache.set(cacheKey, {
-    responseJson: responseObj,
-    expiresAtMs: Date.now() + safeTtlHours * 3600 * 1000,
-    hitCount: 0,
-  });
+export async function fetchAiDiagnostics(days = 30): Promise<AiDiagnosticRow[]> {
+  const sql = getNeonSql();
+  if (!sql) throw new Error('Neon diagnostics storage is not configured.');
+  const windowDays = Math.max(1, Math.min(90, Math.floor(days)));
+  return (await sql`
+    SELECT event_date::text AS event_date, event_type, inference_source, error_category,
+           SUM(event_count)::int AS event_count
+    FROM ai_diagnostics_daily
+    WHERE event_date >= CURRENT_DATE - (${windowDays - 1} * INTERVAL '1 day')
+    GROUP BY event_date, event_type, inference_source, error_category
+    ORDER BY event_date DESC, event_type, inference_source
+  `) as AiDiagnosticRow[];
 }

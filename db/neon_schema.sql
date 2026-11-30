@@ -8,7 +8,7 @@
 --   * Raw lease text, tenant names, SSNs, phone numbers, bank accounts, and
 --     street addresses are NEVER stored in Neon.
 --   * Only user-approved anonymized lease metrics/facts, personal budget
---     preferences, and TTL-bounded Gemini response cache entries are stored.
+--     preferences, and aggregate AI diagnostics counters are stored.
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS renter_profiles (
@@ -45,23 +45,22 @@ CREATE TABLE IF NOT EXISTS saved_anonymized_leases (
 CREATE INDEX IF NOT EXISTS idx_saved_leases_user_created
   ON saved_anonymized_leases (user_id, created_at DESC);
 
--- -----------------------------------------------------------------------------
--- Tier-2 Shared AI Cache (Neon PostgreSQL)
--- Caches strictly anonymized Gemini responses across serverless/Cloudflare
--- workers by SHA-256 input hash with automatic expiration (expires_at).
--- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS ai_response_cache (
-  cache_key TEXT PRIMARY KEY,
-  model_name TEXT NOT NULL,
-  task_type TEXT NOT NULL,
-  response_json JSONB NOT NULL,
-  hit_count INTEGER NOT NULL DEFAULT 0,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  expires_at TIMESTAMPTZ NOT NULL
+-- Anonymous operational counters; never store user IDs, prompts, or lease data.
+CREATE TABLE IF NOT EXISTS ai_diagnostics_daily (
+  event_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  event_type TEXT NOT NULL CHECK (event_type IN (
+    'analysis_completed', 'analysis_fallback',
+    'negotiation_brief_completed', 'negotiation_brief_failed'
+  )),
+  inference_source TEXT NOT NULL CHECK (inference_source IN (
+    'ON_DEVICE', 'IN_CLOUD', 'LOCAL_FALLBACK', 'NOT_APPLICABLE'
+  )),
+  error_category TEXT NOT NULL CHECK (error_category IN (
+    'none', 'offline', 'app_check', 'quota', 'model', 'unknown'
+  )),
+  event_count BIGINT NOT NULL DEFAULT 0 CHECK (event_count >= 0),
+  PRIMARY KEY (event_date, event_type, inference_source, error_category)
 );
 
-CREATE INDEX IF NOT EXISTS idx_ai_cache_expires_at
-  ON ai_response_cache (expires_at);
-
--- Optional periodic cleanup query (can be run via pg_cron or scheduled worker):
--- DELETE FROM ai_response_cache WHERE expires_at < NOW();
+CREATE INDEX IF NOT EXISTS idx_ai_diagnostics_daily_date
+  ON ai_diagnostics_daily (event_date DESC);

@@ -1,4 +1,5 @@
 import { getFirebaseAuthInstance, type AuthUser } from './authService';
+import { generateNegotiationBriefWithFirebaseAI } from './hybridAiService';
 import type { AnalysisReport } from '../types/lease';
 import {
   extractMandatoryExtrasFromFacts,
@@ -14,6 +15,49 @@ let memorySessionUid: string | null = null;
 export function clearBackendSession(): void {
   memorySessionToken = null;
   memorySessionUid = null;
+}
+
+export interface AiDiagnosticEvent {
+  eventType:
+    | 'analysis_completed'
+    | 'analysis_fallback'
+    | 'negotiation_brief_completed'
+    | 'negotiation_brief_failed';
+  source: 'ON_DEVICE' | 'IN_CLOUD' | 'LOCAL_FALLBACK' | 'NOT_APPLICABLE';
+  errorCategory: 'none' | 'offline' | 'app_check' | 'quota' | 'model' | 'unknown';
+}
+
+export interface AiDiagnosticRow {
+  event_date: string;
+  event_type: string;
+  inference_source: string;
+  error_category: string;
+  event_count: number;
+}
+
+export function recordAiDiagnostic(event: AiDiagnosticEvent): void {
+  const auth = getFirebaseAuthInstance();
+  const currentUser = auth?.currentUser;
+  if (!currentUser) return;
+  void currentUser
+    .getIdToken()
+    .then((token) =>
+      fetch('/api/diagnostics/events', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(event),
+      })
+    )
+    .catch(() => undefined);
+}
+
+export function fetchAdminDiagnostics(
+  user: AuthUser
+): Promise<{ days: number; events: AiDiagnosticRow[] }> {
+  return authedFetch(user, '/api/admin/diagnostics');
 }
 
 async function resolveBearerToken(user: AuthUser): Promise<string> {
@@ -130,14 +174,10 @@ export async function deleteLeaseFromVault(
 }
 
 export async function requestNegotiationBrief(
-  user: AuthUser,
   lease: SavedAnonymizedLease,
   annualIncreasePct: number
 ): Promise<{ brief: NegotiationBrief }> {
-  return authedFetch(user, '/api/insights/forecast', {
-    method: 'POST',
-    body: JSON.stringify({ lease, annualIncreasePct }),
-  });
+  return { brief: await generateNegotiationBriefWithFirebaseAI(lease, annualIncreasePct) };
 }
 
 /**

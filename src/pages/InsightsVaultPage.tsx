@@ -40,6 +40,7 @@ import {
   fetchRenterProfile,
   fetchSavedLeases,
   requestNegotiationBrief,
+  recordAiDiagnostic,
   saveLeaseToVault,
   updateRenterProfile,
   updateSavedLeaseInVault,
@@ -329,15 +330,34 @@ export function InsightsVaultPage({
     setBriefError('');
     setCopiedBriefEmail(false);
     try {
-      const res = await requestNegotiationBrief(user, effectiveActiveLease, annualIncreasePct);
+      const res = await requestNegotiationBrief(effectiveActiveLease, annualIncreasePct);
       setBrief(res.brief);
-      const cacheKey = `v2:${effectiveActiveLease.id}:${annualIncreasePct}:${effectiveActiveLease.monthlyExtras}`;
+      recordAiDiagnostic({
+        eventType: 'negotiation_brief_completed',
+        source: 'IN_CLOUD',
+        errorCategory: 'none',
+      });
+      const cacheKey = `v3:${effectiveActiveLease.id}:${annualIncreasePct}:${effectiveActiveLease.monthlyExtras}`;
       briefCacheRef.current.set(cacheKey, res.brief);
     } catch (err) {
+      const message = err instanceof Error ? err.message.toLowerCase() : '';
+      recordAiDiagnostic({
+        eventType: 'negotiation_brief_failed',
+        source: 'NOT_APPLICABLE',
+        errorCategory: message.includes('offline')
+          ? 'offline'
+          : message.includes('app check') || message.includes('appcheck')
+          ? 'app_check'
+          : message.includes('429') || message.includes('quota')
+          ? 'quota'
+          : message.includes('model') || message.includes('gemini')
+          ? 'model'
+          : 'unknown',
+      });
       setBriefError(
         err instanceof Error
           ? err.message
-          : 'Unable to generate Gemini negotiation brief right now.'
+          : 'Unable to generate the Firebase AI Logic brief right now.'
       );
     } finally {
       setLoadingBrief(false);

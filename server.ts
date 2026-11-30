@@ -14,14 +14,15 @@ import {
 } from './server/authMiddleware';
 import {
   deleteSavedLease,
+  fetchAiDiagnostics,
   getRenterProfile,
   isNeonConfigured,
   listSavedLeases,
   saveAnonymizedLease,
+  recordAiDiagnostic,
   updateSavedLease,
   upsertRenterProfile,
 } from './server/neonDb';
-import { generateNegotiationBriefServer, SERVER_GEMINI_MODEL } from './server/aiBackend';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -158,15 +159,15 @@ async function startServer() {
     maxRequests: 25,
     label: 'session',
   });
-  const forecastRateLimit = createRateLimiter({
-    windowMs: 15 * 60 * 1000,
-    maxRequests: 18,
-    label: 'AI forecast',
-  });
   const vaultWriteRateLimit = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     maxRequests: 60,
     label: 'vault update',
+  });
+  const diagnosticsRateLimit = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    maxRequests: 120,
+    label: 'diagnostics',
   });
 
   // =========================================================================
@@ -177,10 +178,8 @@ async function startServer() {
       ok: true,
       storage: isNeonConfigured() ? 'neon_postgres' : 'memory_preview',
       authMode: isFirebaseAuthRequired() ? 'firebase_verified' : 'preview_signed',
-      aiModel: SERVER_GEMINI_MODEL,
-      geminiConfigured: Boolean(
-        process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== '$API_KEY'
-      ),
+      aiProvider: 'firebase_ai_logic',
+      appCheckRequired: true,
     });
   });
 
@@ -416,50 +415,56 @@ async function startServer() {
     }
   });
 
-  // =========================================================================
-  // 5. Gemini 4 Hydrogen Negotiation & Savings Forecast (2-Tier Neon Cached)
-  // =========================================================================
-  app.post('/api/insights/forecast', requireAuth, forecastRateLimit, async (req, res) => {
+  const diagnosticEventTypes = new Set([
+    'analysis_completed',
+    'analysis_fallback',
+    'negotiation_brief_completed',
+    'negotiation_brief_failed',
+  ]);
+  const diagnosticSources = new Set(['ON_DEVICE', 'IN_CLOUD', 'LOCAL_FALLBACK', 'NOT_APPLICABLE']);
+  const diagnosticErrors = new Set(['none', 'offline', 'app_check', 'quota', 'model', 'unknown']);
+
+  app.post('/api/diagnostics/events', requireAuth, diagnosticsRateLimit, async (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    if (
+      typeof body?.eventType !== 'string' || !diagnosticEventTypes.has(body.eventType) ||
+      typeof body.source !== 'string' || !diagnosticSources.has(body.source) ||
+      typeof body.errorCategory !== 'string' || !diagnosticErrors.has(body.errorCategory)
+    ) {
+      res.status(400).json({ error: 'Invalid diagnostics event.' });
+      return;
+    }
     try {
-      const body = req.body as {
-        lease?: SavedAnonymizedLease;
-        annualIncreasePct?: number;
-      };
-
-      const cleanFacts = sanitizeIncomingFacts(body?.lease?.facts);
-      if (!body?.lease || !cleanFacts) {
-        res.status(400).json({ error: 'Anonymized lease facts are required for forecasting.' });
-        return;
-      }
-
-      // Server-side Zero-PII gate before touching Gemini or Neon cache
-      const sanitizedLease: SavedAnonymizedLease = {
-        ...body.lease,
-        facts: cleanFacts,
-      };
-      const leakAudit = auditPayloadForLeaks(JSON.stringify(sanitizedLease), []);
-      if (!leakAudit.passed) {
-        res.status(400).json({
-          error: 'Privacy Firewall blocked this forecast because personal data patterns were detected.',
-          leaks: leakAudit.potentialLeaks,
-        });
-        return;
-      }
-
-      const annualIncreasePct =
-        typeof body.annualIncreasePct === 'number' && Number.isFinite(body.annualIncreasePct)
-          ? Math.max(0, Math.min(20, body.annualIncreasePct))
-          : 5;
-
-      const brief = await generateNegotiationBriefServer(sanitizedLease, annualIncreasePct);
-      res.json({ brief });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unable to generate negotiation brief.';
-      const status = message.includes('GEMINI_API_KEY') ? 503 : 502;
-      res.status(status).json({ error: message });
+      await recordAiDiagnostic({
+        eventType: body.eventType,
+        source: body.source,
+        errorCategory: body.errorCategory,
+      });
+      res.json({ recorded: true });
+    } catch {
+      res.status(503).json({ error: 'Diagnostics storage is unavailable.' });
     }
   });
 
+  app.get('/api/admin/diagnostics', requireAuth, async (req, res) => {
+    const administrators = new Set(
+      (process.env.PRIVLENS_ADMIN_EMAILS || '')
+        .split(',')
+        .map((email) => email.trim().toLowerCase())
+        .filter(Boolean)
+    );
+    if (!req.authUser?.email || !administrators.has(req.authUser.email.toLowerCase())) {
+      res.status(403).json({ error: 'Admin access is required.' });
+      return;
+    }
+    try {
+      res.json({ days: 30, events: await fetchAiDiagnostics(30) });
+    } catch {
+      res.status(503).json({ error: 'Diagnostics storage is unavailable.' });
+    }
+  });
+
+  // =========================================================================
   // =========================================================================
   // 6. Vite Dev Middleware OR Production Static Serving
   // =========================================================================

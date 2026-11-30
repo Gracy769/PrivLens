@@ -15,9 +15,11 @@ PrivLens helps renters understand dense rental leases in plain language (**Engli
    - Users inspect inline highlighted tokens (`[NAME_1]`, `[SSN_1]`, `[ADDRESS_1]`), manually add missed redactions or restore false positives, and inspect the **exact compact anonymized JSON payload** before anything leaves their browser.
    - A live **Zero-Leak Audit** (plus a hard runtime leak gate in Stage 2) verifies 0 raw PII patterns or unredacted surnames appear in the outbound JSON before enabling the approval button, and reports live Stage 1 external network calls (`0`).
 
-2. **Stage 2 — Approved Facts to Cloud Gemini (`InferenceMode.PREFER_IN_CLOUD`) + Per-Clause Audio:**
+2. **Stage 2 — Approved Facts through Firebase AI Logic (`InferenceMode.PREFER_ON_DEVICE`) + Per-Clause Audio:**
    - Only compact structured JSON facts (monthly rent, deposit, multi-currency `$`/`£`/`€`/`CA$`, lease term, notice period, late fee, anonymized clause snippets) are sent after explicit user approval.
-   - Uses **Firebase AI Logic** (`gemini-4-hydrogen`) for plain-language explanations, grounded clause quotes, ready-to-send landlord questions, and **Gemini Native Audio TTS** (`gemini-3.8-flash-lite-tts` with calm Director's Notes) for accessible per-clause read-aloud.
+   - Tries Gemini Nano on-device first; if unavailable, falls back through **Firebase AI Logic** with App Check. Cloud requests use only the exact approved facts JSON. The same Firebase AI Logic integration generates the optional negotiation brief.
+   - Findings include source quotes and an explicit quote-match/review indicator. Users can export an opt-in evidence pack containing only anonymized excerpts, questions, and inference details.
+   - **Gemini Native Audio TTS** (`gemini-3.8-flash-lite-tts` with calm Director's Notes) supports accessible per-clause read-aloud.
    - Works gracefully even when offline or when Gemini Nano is unavailable, with an automatic region-aware local deterministic fallback and browser Web Speech API slow-paced audio (`0.78x`).
 
 ---
@@ -82,7 +84,9 @@ npm run build
 npx wrangler pages deploy dist --project-name privlens --branch main
 ```
 
-Set the Pages Function secrets `DATABASE_URL` and `FIREBASE_WEB_API_KEY` in Cloudflare. `DATABASE_URL` must be the pooled Neon connection string. Set `GEMINI_API_KEY` only if using the optional server-side negotiation brief; lease analysis and clause audio use Firebase AI Logic from the client.
+Set the Pages Function secrets `DATABASE_URL`, `FIREBASE_WEB_API_KEY`, and `PRIVLENS_ADMIN_EMAILS` in Cloudflare. `DATABASE_URL` must be the pooled Neon connection string. `PRIVLENS_ADMIN_EMAILS` is a comma-separated allowlist for `/admin/diagnostics`. All generative AI features use Firebase AI Logic from the client and require App Check; no server-side Gemini API key is used.
+
+Run the additive migration in `db/migrations/20261130_ai_diagnostics.sql` against the Neon branch before deploying this version. The admin diagnostics page shows 30-day aggregate counts only; it never stores account IDs, prompts, or lease data.
 
 ---
 

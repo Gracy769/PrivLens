@@ -31,7 +31,9 @@ interface ApproveBeforeSendPanelProps {
   stage1ExternalRequests?: number;
   isOffline: boolean;
   firebaseConfigured: boolean;
+  appCheckConfigured: boolean;
   isAnalyzing: boolean;
+  analysisError?: string;
   onAddManualRedaction: (term: string, category: PiiCategory) => void;
   onToggleSpan: (spanId: string) => void;
   onBack: () => void;
@@ -61,7 +63,9 @@ export function ApproveBeforeSendPanel({
   stage1ExternalRequests = 0,
   isOffline,
   firebaseConfigured,
+  appCheckConfigured,
   isAnalyzing,
+  analysisError,
   onAddManualRedaction,
   onToggleSpan,
   onBack,
@@ -432,6 +436,11 @@ export function ApproveBeforeSendPanel({
 
             {/* Approval Gate CTAs */}
             <div className="space-y-2.5 pt-1">
+              {analysisError && (
+                <p role="alert" className="rounded-lg bg-rose-50 px-3.5 py-3 text-xs leading-relaxed text-rose-800">
+                  {analysisError} Your reviewed anonymized payload is still here; you can retry without uploading the lease again.
+                </p>
+              )}
               <button
                 type="button"
                 disabled={isAnalyzing || !leakAudit.passed}
@@ -443,10 +452,23 @@ export function ApproveBeforeSendPanel({
                   ? 'Analyzing Anonymized Facts...'
                   : isOffline
                   ? 'Approve & Analyze Offline'
+                  : firebaseConfigured && appCheckConfigured
+                  ? 'Approve & Analyze with Hybrid AI'
                   : firebaseConfigured
-                  ? 'Approve & Send Facts to Cloud Gemini'
+                  ? 'Approve & Analyze On-Device / Locally'
                   : 'Approve & Analyze Anonymized Facts'}
               </button>
+
+              {firebaseConfigured && !appCheckConfigured && !isOffline && (
+                <p className="rounded-lg bg-amber-50 px-3.5 py-3 text-xs leading-relaxed text-amber-900">
+                  App Check is not configured. This run will stay on-device or use the local analyzer; no cloud request will be made.
+                </p>
+              )}
+              {firebaseConfigured && appCheckConfigured && !isOffline && (
+                <p className="text-center text-[11px] leading-relaxed text-[#636363]">
+                  After approval, Firebase AI Logic tries Gemini Nano on this device first and uses its App Check protected cloud model if needed. Only the anonymized JSON above is sent.
+                </p>
+              )}
 
               <button
                 type="button"
