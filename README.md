@@ -46,9 +46,11 @@ npx tsx --test src/lib/*.test.ts src/landing/data/demoLease.test.ts
 
 > Note: If opened in a browser without Gemini Nano, PrivLens still protects privacy locally using Layer 2 deterministic regex redaction + Approve-Before-Send + offline/cloud fallback.
 
-### 3. Connect Your Firebase Project & App Check (Replace `$API_KEY`)
+### 3. Configure Firebase AI Logic and App Check
 
-Copy `.env.example` to `.env` and replace the `$API_KEY` placeholders with your Firebase Web App credentials from the Firebase Console (**AI Services → AI Logic → Get Started**):
+In the Firebase Console, open **AI Services → AI Logic → Get started** and select **Gemini Developer API**. This provisions the Firebase AI Logic provider configuration required by the client SDK. Register the web app with App Check using reCAPTCHA Enterprise and add the production domain to the reCAPTCHA key's allowed domains.
+
+Copy `.env.example` to `.env.local` and replace the `$API_KEY` placeholders with your Firebase Web App credentials from **Project settings → Your apps**:
 
 ```env
 VITE_FIREBASE_API_KEY="$API_KEY"
@@ -62,22 +64,23 @@ VITE_FIREBASE_APPCHECK_DEBUG="false"
 ```
 
 **Important (App Check Enforcement — Nov 2, 2026):**
-- For production hosting on Cloudflare Pages, register your domain with **reCAPTCHA Enterprise** under **Firebase Console → Security → App Check** and paste the site key into `VITE_FIREBASE_RECAPTCHA_SITE_KEY`.
+- For production hosting on Cloudflare Pages, register the web app with **reCAPTCHA Enterprise** under **Firebase Console → Security → App Check** and set the same site key in `VITE_FIREBASE_RECAPTCHA_SITE_KEY`.
 - For local `localhost` testing, set `VITE_FIREBASE_APPCHECK_DEBUG="true"` in `.env` (never commit `.env` or debug tokens), copy the debug token printed by Firebase in DevTools Console, and register it under **App Check → Apps → Manage debug tokens**.
 
 ---
 
 ## Deploying to Cloudflare Pages
 
-This repo includes `public/_redirects` and `public/_headers` for zero-config Cloudflare Pages deployment:
+This repo includes Cloudflare Pages Functions in `functions/`, Pages settings in `wrangler.toml`, and a SPA fallback in `public/_redirects`.
 
-1. Push this repository to GitHub (public, with the included Apache 2.0 `LICENSE`).
-2. In **Cloudflare Dashboard → Workers & Pages → Create → Pages → Connect to Git**.
-3. Configure build settings:
-   - **Build command:** `npm run build`
-   - **Build output directory:** `dist`
-4. Add your `VITE_FIREBASE_*` environment variables under **Settings → Environment Variables**.
-5. Deploy!
+Build with the Firebase values available to Vite, then upload the built site with Wrangler:
+
+```bash
+npm run build
+npx wrangler pages deploy dist --project-name privlens --branch main
+```
+
+Set the Pages Function secrets `DATABASE_URL` and `FIREBASE_WEB_API_KEY` in Cloudflare. `DATABASE_URL` must be the pooled Neon connection string. Set `GEMINI_API_KEY` only if using the optional server-side negotiation brief; lease analysis and clause audio use Firebase AI Logic from the client.
 
 ---
 
