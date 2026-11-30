@@ -62,7 +62,7 @@ const REGEX_PATTERNS: Array<{ category: PiiCategory; regex: RegExp; group?: numb
   {
     category: 'ADDRESS',
     regex:
-      /\b\d{1,6}[ \t]+[A-Za-z0-9.'-]+(?:[ \t]+[A-Za-z0-9.'-]+){0,3}[ \t]+(?:Avenue|Ave\.?|Street|St\.?|Road|Rd\.?|Boulevard|Blvd\.?|Terrace|Ter\.?|Lane|Ln\.?|Drive|Dr\.?|Court|Ct\.?|Way|Place|Pl\.?|Parkway|Pkwy\.?|Crescent|Cres\.?|Close|Mews|Square|Sq\.?|Circle|Cir\.?|Trail|Trl\.?|Highway|Hwy\.?|Gardens|Row)(?:[, \t]+(?:Apt\.?|Unit|Flat|Suite|Ste\.?|#)[ \t]*[A-Za-z0-9-]+)?(?:,[ \t]*[A-Za-z. ]+(?:,[ \t]*[A-Z]{2}(?:[ \t]+\d{5}(?:-\d{4})?)?)?)?/gi,
+      /\b\d{1,6}[ \t]+[A-Za-z0-9.'-]+(?:[ \t]+[A-Za-z0-9.'-]+){0,3}[ \t]+(?:Avenue|Ave\.?|Street|St\.?|Road|Rd\.?|Boulevard|Blvd\.?|Terrace|Ter\.?|Lane|Ln\.?|Drive|Dr\.?|Court|Ct\.?|Way|Place|Pl\.?|Parkway|Pkwy\.?|Crescent|Cres\.?|Close|Mews|Square|Sq\.?|Circle|Cir\.?|Trail|Trl\.?|Highway|Hwy\.?|Gardens|Row)(?:[, \t]+(?:Apt\.?|Unit|Flat|Suite|Ste\.?|#)[ \t]*[A-Za-z0-9-]+)?(?:,[ \t]*[A-Za-z.]+(?:[ \t]+[A-Za-z.]+)*(?:,[ \t]*[A-Z]{2}(?:[ \t]+\d{5}(?:-\d{4})?)?)?|,[ \t]*\d{5}(?:-\d{4})?)?/gi,
   },
   // P.O. Box mailing addresses
   {

@@ -25,6 +25,16 @@ test('Layer 2 regex redacts SSN, email, phone, account, address, and names on ag
   assert.ok(redacted.includes('Landlord: [NAME_1]\nTenant: [NAME_2]\nTenant SSN: [SSN_1]'), 'Newlines and field labels must never be swallowed across lines');
 });
 
+test('Street address redaction includes a trailing ZIP code even without a state', () => {
+  const address = 'Property Address: 742 Evergreen Terrace, Apt 4B, 94107';
+  const spans = buildTwoLayerRedactions(address, []);
+  const redacted = applyRedactions(address, spans);
+
+  assert.ok(!redacted.includes('742 Evergreen Terrace'));
+  assert.ok(!redacted.includes('94107'));
+  assert.ok(redacted.includes('[ADDRESS_1]'));
+});
+
 test('Layer 1 Nano candidates merge cleanly with Layer 2 regex without index corruption', () => {
   const sample = 'Tenant: Alex Morgan lives at 120 Oak Street and uses email alex@example.test.';
   const spans = buildTwoLayerRedactions(sample, [
