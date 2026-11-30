@@ -842,6 +842,7 @@ export function LeaseWorkspace({
             {step === 3 && report && (
               <motion.div
                 key="step3"
+                className="w-full min-w-0"
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -8 }}

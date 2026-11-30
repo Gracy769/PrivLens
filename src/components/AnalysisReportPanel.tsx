@@ -327,10 +327,10 @@ export function AnalysisReportPanel({
   };
 
   return (
-    <div className="space-y-7" data-testid="analysis-report-panel">
+    <div className="w-full min-w-0 space-y-7" data-testid="analysis-report-panel">
       {/* Top Header + Actions */}
-      <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between border-b border-black/[0.06] pb-6">
-        <div>
+      <div className="flex w-full min-w-0 flex-col gap-4 border-b border-black/[0.06] pb-6">
+        <div className="w-full min-w-0">
           <p className="text-xs font-semibold text-[#FF0083] mb-1.5">
             {ui.stepTag}
           </p>
@@ -340,7 +340,7 @@ export function AnalysisReportPanel({
           <p className="mt-1.5 text-[15px] text-[#636363] max-w-2xl">{report.summary}</p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 no-print shrink-0">
+        <div className="flex w-full flex-wrap items-center gap-2 no-print">
           {onDraftEmailFromFlags && report.flags.length > 0 && (
             <button
               type="button"
