@@ -107,6 +107,6 @@ This repository includes a matching Cloudflare Pages Functions edge backend (`fu
      - `FIREBASE_WEB_API_KEY` — Firebase Web API key (strictly enforces verified Firebase Auth ID tokens on all `/api/insights/*` routes and disables preview session minting)
    - **Frontend Build Variables (Vite):**
      - `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`
-     - `VITE_RECAPTCHA_ENTERPRISE_SITE_KEY` *(optional — enables Firebase App Check)*
+     - `VITE_FIREBASE_RECAPTCHA_SITE_KEY` *(required for production App Check; register the Cloudflare Pages hostname in Firebase App Check)*
 4. Deploy and check `GET https://<your-domain>/api/health` to confirm:
    `{"ok":true,"runtime":"cloudflare_pages_functions","storage":"neon_postgres","authMode":"firebase_verified","geminiConfigured":true}`
