@@ -7,6 +7,8 @@ import {
   computeCostBreakdown,
   computeRenewalForecast,
   extractMandatoryExtrasFromFacts,
+  normalizeNegotiationSavings,
+  sanitizeNegotiationImpactText,
   splitBreakdownByRoommates,
   type NegotiationBrief,
   type SavedAnonymizedLease,
@@ -169,7 +171,8 @@ test('buildNegotiationBriefLetter formats Gemini talking points into a polite la
         topic: 'Monthly Amenity Fee',
         currentTerm: '$45/month',
         suggestedAsk: 'Could we waive the monthly amenity fee for a 12-month lease?',
-        potentialImpact: 'Saves $540/yr',
+        potentialImpact: 'Lowering this recurring fee could reduce the annual cost if accepted.',
+        estimatedAnnualSavings: 540,
       },
     ],
     renewalWatchout: 'Submit notice 30 days before Day 360.',
@@ -182,4 +185,48 @@ test('buildNegotiationBriefLetter formats Gemini talking points into a polite la
   assert.ok(letter.subject.includes('Harborview 1BR'));
   assert.ok(letter.body.includes('Monthly Amenity Fee'));
   assert.ok(letter.body.includes('waive the monthly amenity fee'));
+});
+
+test('negotiation savings total is derived from itemized estimates and stays under the annual cost cap', () => {
+  const points = [
+    {
+      topic: 'Late fees',
+      currentTerm: 'Late fee may apply',
+      suggestedAsk: 'Ask for a grace period',
+      potentialImpact: 'The change could lower costs if accepted.',
+      estimatedAnnualSavings: 599,
+    },
+    {
+      topic: 'Monthly extras',
+      currentTerm: 'Recurring fees apply',
+      suggestedAsk: 'Ask which fees can be removed',
+      potentialImpact: 'The change could lower costs if accepted.',
+      estimatedAnnualSavings: 540,
+    },
+  ];
+
+  const uncapped = normalizeNegotiationSavings(points, 2_000);
+  assert.equal(uncapped.estimatedAnnualSavings, 1_139);
+  assert.equal(
+    uncapped.talkingPoints.reduce((sum, point) => sum + point.estimatedAnnualSavings, 0),
+    uncapped.estimatedAnnualSavings
+  );
+
+  const capped = normalizeNegotiationSavings(points, 1_000);
+  assert.equal(capped.estimatedAnnualSavings, 1_000);
+  assert.equal(
+    capped.talkingPoints.reduce((sum, point) => sum + point.estimatedAnnualSavings, 0),
+    capped.estimatedAnnualSavings
+  );
+});
+
+test('negotiation impact prose drops unsupported numeric savings claims', () => {
+  assert.equal(
+    sanitizeNegotiationImpactText('Annual savings of approximately $599 if fees are minimized.'),
+    'Any savings depend on what the landlord accepts; the amount cannot be determined from the lease alone.'
+  );
+  assert.equal(
+    sanitizeNegotiationImpactText('The landlord may consider lowering recurring fees.'),
+    'The landlord may consider lowering recurring fees.'
+  );
 });

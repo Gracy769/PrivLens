@@ -94,17 +94,70 @@ export interface NegotiationBrief {
   headline: string;
   estimatedAnnualSavings: number;
   currencySymbol: string;
-  talkingPoints: Array<{
-    topic: string;
-    currentTerm: string;
-    suggestedAsk: string;
-    potentialImpact: string;
-  }>;
+  talkingPoints: NegotiationTalkingPoint[];
   renewalWatchout: string;
   disclaimer: string;
   modelUsed: string;
   cached: boolean;
   cacheLayer: 'memory' | 'neon' | 'live';
+}
+
+export interface NegotiationTalkingPoint {
+  topic: string;
+  currentTerm: string;
+  suggestedAsk: string;
+  potentialImpact: string;
+  estimatedAnnualSavings: number;
+}
+
+export const UNQUANTIFIED_NEGOTIATION_IMPACT =
+  'Any savings depend on what the landlord accepts; the amount cannot be determined from the lease alone.';
+
+/** Remove unsupported arithmetic from model-written impact prose. */
+export function sanitizeNegotiationImpactText(value: string): string {
+  const text = value.trim();
+  if (!text || /\d/.test(text)) return UNQUANTIFIED_NEGOTIATION_IMPACT;
+  return text;
+}
+
+/**
+ * Clamp model estimates to a defensible annual cost ceiling and derive the
+ * headline total from the displayed talking points, so they cannot disagree.
+ */
+export function normalizeNegotiationSavings(
+  points: NegotiationTalkingPoint[],
+  maxAnnualSavings: number
+): { talkingPoints: NegotiationTalkingPoint[]; estimatedAnnualSavings: number } {
+  const cap = Number.isFinite(maxAnnualSavings)
+    ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(maxAnnualSavings)))
+    : 0;
+  const requested = points.map((point) => {
+    const amount = Number(point.estimatedAnnualSavings);
+    return Number.isFinite(amount) ? Math.min(cap, Math.max(0, Math.round(amount))) : 0;
+  });
+  const requestedTotal = requested.reduce((sum, amount) => sum + amount, 0);
+
+  let normalized = requested;
+  if (requestedTotal > cap && requestedTotal > 0) {
+    const exact = requested.map((amount) => (amount / requestedTotal) * cap);
+    normalized = exact.map(Math.floor);
+    let remainder = cap - normalized.reduce((sum, amount) => sum + amount, 0);
+    const remainderOrder = exact
+      .map((amount, index) => ({ index, fraction: amount - Math.floor(amount) }))
+      .sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+    for (let index = 0; remainder > 0; index += 1, remainder -= 1) {
+      normalized[remainderOrder[index % remainderOrder.length].index] += 1;
+    }
+  }
+
+  const talkingPoints = points.map((point, index) => ({
+    ...point,
+    estimatedAnnualSavings: normalized[index] ?? 0,
+  }));
+  return {
+    talkingPoints,
+    estimatedAnnualSavings: normalized.reduce((sum, amount) => sum + amount, 0),
+  };
 }
 
 /**

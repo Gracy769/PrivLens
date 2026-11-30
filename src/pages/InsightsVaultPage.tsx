@@ -81,7 +81,7 @@ export function InsightsVaultPage({
   // Sample seeding state
   const [seedingSamples, setSeedingSamples] = useState(false);
 
-  // Gemini 4 Hydrogen Brief state + client-side cache per lease/increase
+  // Gemini negotiation brief state + client-side cache per lease/increase
   const briefCacheRef = useRef<Map<string, NegotiationBrief>>(new Map());
   const [brief, setBrief] = useState<NegotiationBrief | null>(null);
   const [loadingBrief, setLoadingBrief] = useState(false);
@@ -331,7 +331,7 @@ export function InsightsVaultPage({
     try {
       const res = await requestNegotiationBrief(user, effectiveActiveLease, annualIncreasePct);
       setBrief(res.brief);
-      const cacheKey = `${effectiveActiveLease.id}:${annualIncreasePct}:${effectiveActiveLease.monthlyExtras}`;
+      const cacheKey = `v2:${effectiveActiveLease.id}:${annualIncreasePct}:${effectiveActiveLease.monthlyExtras}`;
       briefCacheRef.current.set(cacheKey, res.brief);
     } catch (err) {
       setBriefError(
@@ -417,7 +417,7 @@ export function InsightsVaultPage({
             <p className="mt-3.5 text-[15px] leading-relaxed text-[#636363] max-w-xl mx-auto">
               Save strictly anonymized lease numbers across sessions, visualize true 12-month cash
               outlay, forecast 3-year rent renewals, compare two apartments side by side, and
-              generate Gemini 4 Hydrogen negotiation briefs.
+              generate Gemini negotiation briefs.
             </p>
 
             <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
@@ -461,7 +461,7 @@ export function InsightsVaultPage({
               {
                 sticker: 'balanceScale' as const,
                 title: 'Compare 2 Leases + AI Brief',
-                desc: 'Put two apartments head-to-head on real cost & risk flags, and run cached Gemini 4 Hydrogen negotiation tips.',
+                desc: 'Put two apartments head-to-head on real cost & risk flags, and run cached Gemini negotiation tips.',
               },
             ].map((item) => (
               <div
@@ -903,14 +903,14 @@ export function InsightsVaultPage({
               </div>
             </section>
 
-            {/* 3. Server-Side Gemini 4 Hydrogen Negotiation & Savings Brief (2-Tier Neon Cached) */}
+            {/* 3. Server-Side Gemini Negotiation Brief (2-Tier Neon Cached) */}
             <section className="lemonade-card rounded-2xl p-6 sm:p-8 space-y-5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-black/[0.06] pb-5">
                 <div className="flex items-start gap-4">
                   <InsightSticker kind="aiBrief" size="md" label="Gemini negotiation brief" />
                   <div>
                     <p className="text-xs font-bold text-[#FF0083]">
-                      03. Gemini 4 Hydrogen · Server-Cached Strategy
+                      03. Gemini · Server-Cached Strategy
                     </p>
                     <h2 className="mt-1 font-editorial text-xl sm:text-2xl font-bold text-[#4A4A4A]">
                       Personalized negotiation savings brief
@@ -966,9 +966,14 @@ export function InsightsVaultPage({
                       </p>
                     </div>
                     <div className="shrink-0 text-left sm:text-right">
-                      <p className="text-xs font-semibold text-[#0B9E83]">Potential 1st-year savings</p>
+                      <p className="text-xs font-semibold text-[#0B9E83]">AI-estimated potential savings · 12 months</p>
                       <p className="text-2xl font-extrabold text-[#4A4A4A] font-mono tabular-nums">
-                        {formatMoney(brief.estimatedAnnualSavings, brief.currencySymbol)}
+                        {brief.estimatedAnnualSavings > 0
+                          ? formatMoney(brief.estimatedAnnualSavings, brief.currencySymbol)
+                          : 'Not estimated'}
+                      </p>
+                      <p className="text-[11px] text-[#636363]">
+                        Conditional estimate; not guaranteed by the lease or landlord.
                       </p>
                     </div>
                   </div>
@@ -986,6 +991,12 @@ export function InsightsVaultPage({
                           </p>
                           <p className="text-xs text-[#4A4A4A]">
                             <strong className="text-[#FF0083]">Suggested ask:</strong> {tp.suggestedAsk}
+                          </p>
+                          <p className="text-xs text-[#0B9E83] font-bold">
+                            Potential annual impact:{' '}
+                            {tp.estimatedAnnualSavings > 0
+                              ? formatMoney(tp.estimatedAnnualSavings, brief.currencySymbol)
+                              : 'not estimated'}
                           </p>
                           <p className="text-xs text-[#0B9E83] font-semibold">{tp.potentialImpact}</p>
                         </div>
